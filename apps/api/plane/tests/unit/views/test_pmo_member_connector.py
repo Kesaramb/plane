@@ -253,12 +253,38 @@ class TestToken:
         return mc.member_token(rf.post("/api/pmo/member/token/", raw, content_type="application/json", **headers))
 
     @pytest.fixture(autouse=True)
-    def configured(self, monkeypatch):
+    def configured(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PMO_MEMBER_CONNECTOR_SECRET", SECRET)
+        # never the real secret file of whichever machine runs this
+        monkeypatch.setattr(mc, "SECRET_FILE", str(tmp_path / "secret"))
+
+    def write_secret_file(self, value):
+        with open(mc.SECRET_FILE, "w", encoding="utf-8") as f:
+            f.write(value)
 
     def test_without_a_configured_secret_nothing_is_handed_out(self, monkeypatch):
         monkeypatch.delenv("PMO_MEMBER_CONNECTOR_SECRET")
         assert self.call({"uid": UID}, secret="").status_code == 404
+
+    def test_the_secret_can_come_from_a_file(self, monkeypatch):
+        monkeypatch.delenv("PMO_MEMBER_CONNECTOR_SECRET")
+        self.write_secret_file(SECRET + "\n")
+        with mock.patch.object(mc, "_active_user", return_value=None):
+            response = self.call({"uid": UID})
+        # past the secret check: what is refused now is the unknown user, not the caller
+        assert response.status_code == 404
+        assert json.loads(response.content) == {"error": "no such active user"}
+
+    def test_a_short_secret_in_the_file_counts_as_none(self, monkeypatch):
+        monkeypatch.delenv("PMO_MEMBER_CONNECTOR_SECRET")
+        self.write_secret_file("short")
+        assert self.call({"uid": UID}, secret="short").status_code == 404
+
+    def test_the_environment_wins_over_the_file(self):
+        self.write_secret_file("f" * 40)
+        response = self.call({"uid": UID}, secret="f" * 40)
+        assert response.status_code == 404
+        assert response.content == b""
 
     def test_a_short_configured_secret_counts_as_none(self, monkeypatch):
         monkeypatch.setenv("PMO_MEMBER_CONNECTOR_SECRET", "short")
