@@ -62,6 +62,7 @@ import base64
 import hashlib
 import html
 import logging
+import re
 from urllib.parse import parse_qs, urlparse
 
 from django.conf import settings
@@ -84,6 +85,17 @@ TRUSTED_APPS = (
     ("Claude", "claude.com", lambda p: p == "/api/mcp/auth_callback"),
     # ChatGPT gives every connector its own callback: /connector/oauth/<id>
     ("ChatGPT", "chatgpt.com", lambda p: p.startswith(_OAUTH_ID) and len(p) > len(_OAUTH_ID)),
+    # Gemini gives every custom MCP connector its own callback on Google's account-linking
+    # redirector: /r/user_bound_custom-mcp-<id>. Only that shape: the same host serves
+    # /r/<project-id> for any Google Cloud project, and a project id cannot contain "_",
+    # so nobody's own Google project can pass for one of these.
+    (
+        "Gemini",
+        "oauth-redirect.googleusercontent.com",
+        lambda p: re.fullmatch(r"/r/user_bound_custom-mcp-[A-Za-z0-9]+", p) is not None,
+    ),
+    # The BrandFactory Staff app in the cloud: its "Sign in with Plane" comes back here
+    ("BrandFactory Staff", "staff.gobrandfactory.com", lambda p: p == "/pmo/auth/callback"),
 )
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
@@ -219,7 +231,7 @@ def sign_in(request):
     """
     uri = _original(request)
     if not uri:
-        return _page(400, "Nothing to resume", "<p>Start again from Claude or the dashboard.</p>")
+        return _page(400, "Nothing to resume", "<p>Start again from the app you were connecting, or from the dashboard.</p>")
     if request.user.is_authenticated:
         return _not_admin_page(request, uri) if not _is_admin(request) else HttpResponseRedirect(uri)
     return _sign_in_then(uri)
@@ -252,7 +264,7 @@ def resume(request):
         return _page(
             400,
             "This sign-in has expired",
-            "<p>You're signed in now. Go back to Claude and choose <b>Connect</b> on PMO "
+            "<p>You're signed in now. Go back to the app and choose <b>Connect</b> on PMO "
             "again, or <a href='/dashboard/'>open the dashboard</a>.</p>",
         )
     if not request.user.is_authenticated:
@@ -279,7 +291,7 @@ def denied(request):
         return _page(
             403,
             "PMO doesn't recognise the app asking to connect",
-            "<p>PMO only sends approvals back to Claude or ChatGPT. If you didn't just choose "
+            "<p>PMO only sends approvals back to Claude, ChatGPT or Gemini. If you didn't just choose "
             "<b>Connect</b> in one of them, close this page.</p>",
         )
     if request.user.is_authenticated and not _is_admin(request):

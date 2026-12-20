@@ -101,7 +101,7 @@ def _unknown_app_page():
     return _page(
         403,
         "PMO doesn't recognise the app asking to connect",
-        "<p>PMO only sends approvals back to Claude or ChatGPT. If you didn't just choose "
+        "<p>PMO only sends approvals back to Claude, ChatGPT or Gemini. If you didn't just choose "
         "<b>Connect</b> in one of them, close this page.</p>",
     )
 

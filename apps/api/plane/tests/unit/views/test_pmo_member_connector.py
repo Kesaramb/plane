@@ -131,6 +131,48 @@ class TestStartAndDenied:
 
 
 @pytest.mark.unit
+class TestTrustedApps:
+    def test_the_cloud_staff_app_is_trusted_at_its_callback_only(self):
+        assert pmo_connector._app("https://staff.gobrandfactory.com/pmo/auth/callback") == "BrandFactory Staff"
+        for refused in (
+            "https://staff.gobrandfactory.com/auth/callback",
+            "https://staff.gobrandfactory.com/pmo/auth/callback/extra",
+            "http://staff.gobrandfactory.com/pmo/auth/callback",
+            "https://staff.gobrandfactory.com:8443/pmo/auth/callback",
+            "https://staff.gobrandfactory.com.evil.example/pmo/auth/callback",
+            "https://staff.gobrandfactory.com@evil.example/pmo/auth/callback",
+            "https://evil.staff.gobrandfactory.com/pmo/auth/callback",
+        ):
+            assert pmo_connector._app(refused) is None, refused
+
+    def test_gemini_is_trusted_at_its_custom_connector_callbacks_only(self):
+        # As Gemini sent it when connecting PMO
+        sent = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c48452228f2c187c02fdf8"
+        assert pmo_connector._app(sent) == "Gemini"
+        for refused in (
+            "https://oauth-redirect.googleusercontent.com/r/someones-own-project",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c4/extra",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c4/../other",
+            "https://oauth-redirect.googleusercontent.com/user_bound_custom-mcp-a7c4",
+            "http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c4",
+            "https://oauth-redirect.googleusercontent.com:8443/r/user_bound_custom-mcp-a7c4",
+            "https://oauth-redirect.googleusercontent.com.evil.example/r/user_bound_custom-mcp-a7c4",
+            "https://oauth-redirect.googleusercontent.com@evil.example/r/user_bound_custom-mcp-a7c4",
+            "https://evil.googleusercontent.com/r/user_bound_custom-mcp-a7c4",
+        ):
+            assert pmo_connector._app(refused) is None, refused
+
+    def test_gemini_authorize_request_reaches_the_member_flow(self):
+        uri = (
+            "/authorize?response_type=code&client_id=x"
+            "&redirect_uri=https%3A%2F%2Foauth-redirect.googleusercontent.com%2Fr%2Fuser_bound_custom-mcp-a7c4"
+            "&state=s"
+        )
+        assert mc._authorize_for_app(uri) == "Gemini"
+
+
+@pytest.mark.unit
 class TestApprove:
     def approve(self, user, req=None):
         request = rf.get(mc.MEMBER_APPROVE_PATH, {"req": req if req is not None else req_for()})
