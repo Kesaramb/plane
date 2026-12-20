@@ -131,6 +131,48 @@ class TestStartAndDenied:
 
 
 @pytest.mark.unit
+class TestTrustedApps:
+    def test_the_cloud_staff_app_is_trusted_at_its_callback_only(self):
+        assert pmo_connector._app("https://staff.gobrandfactory.com/pmo/auth/callback") == "BrandFactory Staff"
+        for refused in (
+            "https://staff.gobrandfactory.com/auth/callback",
+            "https://staff.gobrandfactory.com/pmo/auth/callback/extra",
+            "http://staff.gobrandfactory.com/pmo/auth/callback",
+            "https://staff.gobrandfactory.com:8443/pmo/auth/callback",
+            "https://staff.gobrandfactory.com.evil.example/pmo/auth/callback",
+            "https://staff.gobrandfactory.com@evil.example/pmo/auth/callback",
+            "https://evil.staff.gobrandfactory.com/pmo/auth/callback",
+        ):
+            assert pmo_connector._app(refused) is None, refused
+
+    def test_gemini_is_trusted_at_its_custom_connector_callbacks_only(self):
+        # As Gemini sent it when connecting PMO
+        sent = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c48452228f2c187c02fdf8"
+        assert pmo_connector._app(sent) == "Gemini"
+        for refused in (
+            "https://oauth-redirect.googleusercontent.com/r/someones-own-project",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c4/extra",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c4/../other",
+            "https://oauth-redirect.googleusercontent.com/user_bound_custom-mcp-a7c4",
+            "http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-a7c4",
+            "https://oauth-redirect.googleusercontent.com:8443/r/user_bound_custom-mcp-a7c4",
+            "https://oauth-redirect.googleusercontent.com.evil.example/r/user_bound_custom-mcp-a7c4",
+            "https://oauth-redirect.googleusercontent.com@evil.example/r/user_bound_custom-mcp-a7c4",
+            "https://evil.googleusercontent.com/r/user_bound_custom-mcp-a7c4",
+        ):
+            assert pmo_connector._app(refused) is None, refused
+
+    def test_gemini_authorize_request_reaches_the_member_flow(self):
+        uri = (
+            "/authorize?response_type=code&client_id=x"
+            "&redirect_uri=https%3A%2F%2Foauth-redirect.googleusercontent.com%2Fr%2Fuser_bound_custom-mcp-a7c4"
+            "&state=s"
+        )
+        assert mc._authorize_for_app(uri) == "Gemini"
+
+
+@pytest.mark.unit
 class TestApprove:
     def approve(self, user, req=None):
         request = rf.get(mc.MEMBER_APPROVE_PATH, {"req": req if req is not None else req_for()})
@@ -253,12 +295,38 @@ class TestToken:
         return mc.member_token(rf.post("/api/pmo/member/token/", raw, content_type="application/json", **headers))
 
     @pytest.fixture(autouse=True)
-    def configured(self, monkeypatch):
+    def configured(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PMO_MEMBER_CONNECTOR_SECRET", SECRET)
+        # never the real secret file of whichever machine runs this
+        monkeypatch.setattr(mc, "SECRET_FILE", str(tmp_path / "secret"))
+
+    def write_secret_file(self, value):
+        with open(mc.SECRET_FILE, "w", encoding="utf-8") as f:
+            f.write(value)
 
     def test_without_a_configured_secret_nothing_is_handed_out(self, monkeypatch):
         monkeypatch.delenv("PMO_MEMBER_CONNECTOR_SECRET")
         assert self.call({"uid": UID}, secret="").status_code == 404
+
+    def test_the_secret_can_come_from_a_file(self, monkeypatch):
+        monkeypatch.delenv("PMO_MEMBER_CONNECTOR_SECRET")
+        self.write_secret_file(SECRET + "\n")
+        with mock.patch.object(mc, "_active_user", return_value=None):
+            response = self.call({"uid": UID})
+        # past the secret check: what is refused now is the unknown user, not the caller
+        assert response.status_code == 404
+        assert json.loads(response.content) == {"error": "no such active user"}
+
+    def test_a_short_secret_in_the_file_counts_as_none(self, monkeypatch):
+        monkeypatch.delenv("PMO_MEMBER_CONNECTOR_SECRET")
+        self.write_secret_file("short")
+        assert self.call({"uid": UID}, secret="short").status_code == 404
+
+    def test_the_environment_wins_over_the_file(self):
+        self.write_secret_file("f" * 40)
+        response = self.call({"uid": UID}, secret="f" * 40)
+        assert response.status_code == 404
+        assert response.content == b""
 
     def test_a_short_configured_secret_counts_as_none(self, monkeypatch):
         monkeypatch.setenv("PMO_MEMBER_CONNECTOR_SECRET", "short")
