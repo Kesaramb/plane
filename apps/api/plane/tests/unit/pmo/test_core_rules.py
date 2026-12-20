@@ -40,11 +40,65 @@ class TestGateViolations:
     def test_closed_portfolio_takes_no_new_active_work(self, status):
         assert rules.placement_violation({"kind": "portfolio", "status": status}) == rules.NOT_ACTIVE
 
-    @pytest.mark.parametrize("status", ["paused", "cancelled", "done"])
+    @pytest.mark.parametrize("status", ["paused", "cancelled"])
     def test_closed_program_takes_no_new_active_work(self, status):
         place = {**PORTFOLIO, "program_status": status}
         assert rules.placement_violation(place) == rules.NOT_ACTIVE
         assert status in rules.describe(rules.NOT_ACTIVE, place=place)
+
+    def test_a_done_program_places_nothing(self):
+        # the outcome happened; its projects carry on to their own finite end (post-launch fixes)
+        place = {**PORTFOLIO, "program_status": "done"}
+        assert rules.placement_violation(place, rules.START) is None
+        assert rules.placement_violation(place, rules.CYCLE) is None
+
+
+@pytest.mark.unit
+class TestFoldedDuplicates:
+    """A duplicate folded into its canonical portfolio sends NEW work there; work that was already
+    in flight when it was folded is left to finish where it is."""
+
+    MERGED_AT = datetime.datetime(2026, 12, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    PLACE = {"kind": "portfolio", "status": "active", "merged_into": "x", "merged_at": MERGED_AT}
+
+    def test_new_unsaved_work_goes_to_the_canonical_portfolio(self):
+        assert rules.placement_violation(self.PLACE) == rules.MERGED_DUPLICATE
+        assert rules.placement_violation(self.PLACE, created_at=None) == rules.MERGED_DUPLICATE
+
+    def test_work_created_after_the_fold_goes_there_too(self):
+        later = self.MERGED_AT + datetime.timedelta(days=1)
+        assert rules.gate_violations(1, True, self.PLACE, created_at=later) == [rules.MERGED_DUPLICATE]
+
+    def test_work_already_there_when_it_was_folded_is_left_alone(self):
+        earlier = self.MERGED_AT - datetime.timedelta(days=30)
+        assert rules.gate_violations(1, True, self.PLACE, rules.START, created_at=earlier) == []
+        assert rules.gate_violations(1, True, self.PLACE, rules.CYCLE, created_at=earlier) == []
+
+    def test_an_unknown_fold_time_never_holds_existing_work_against_it(self):
+        place = {**self.PLACE, "merged_at": None}
+        assert rules.placement_violation(place, created_at=self.MERGED_AT) is None
+        assert rules.placement_violation(place) == rules.MERGED_DUPLICATE
+
+
+@pytest.mark.unit
+class TestIntake:
+    """Audit §5: nothing is pulled from Ad-Hoc Work without being attached to a Portfolio or
+    logged as approved ops. An intake workspace's Ops Desk project holds approved ops."""
+
+    def test_approved_ops_counts(self):
+        place = {"kind": "intake", "project_kind": "ops"}
+        assert rules.placement_violation(place, rules.START) is None
+        assert rules.placement_violation(place, rules.CYCLE) is None
+
+    @pytest.mark.parametrize("project_kind", [None, "project"])
+    def test_other_intake_work_is_not_active_work_yet(self, project_kind):
+        place = {"kind": "intake", "project_kind": project_kind}
+        assert rules.placement_violation(place, rules.START) == rules.NOT_IN_PORTFOLIO
+        assert rules.placement_violation(place, rules.CYCLE) == rules.NOT_IN_PORTFOLIO
+        assert "Ops Desk" in rules.fix_for(rules.NOT_IN_PORTFOLIO, place)
+
+    def test_an_ops_desk_elsewhere_is_no_exception(self):
+        assert rules.placement_violation({"kind": "template", "project_kind": "ops"}) == rules.NOT_IN_PORTFOLIO
 
 
 @pytest.mark.unit
@@ -79,6 +133,25 @@ class TestMessages:
         keep = rules.refusal_message("A-1", [rules.NO_ASSIGNEE], 0, PORTFOLIO, "keep")
         assert "is active work, so it can't lose that" in keep
 
+    def test_keep_offers_a_way_out_that_really_ends_active_work(self):
+        cycle = rules.refusal_message("A-1", [rules.NO_ASSIGNEE], 0, PORTFOLIO, "keep", active_in="cycle")
+        assert "or take it out of the cycle first" in cycle
+        both = rules.refusal_message("A-1", [rules.NO_ASSIGNEE], 0, PORTFOLIO, "keep", active_in="both")
+        assert "or move it out of progress and out of the cycle first" in both
+
+    @pytest.mark.parametrize(
+        "place, who",
+        [
+            ({**PORTFOLIO, "program_status": "paused"}, "Ask the Program Lead to resume the program"),
+            ({**PORTFOLIO, "program_status": "cancelled"}, "Ask the Program Lead whether the program should restart"),
+            ({"kind": "portfolio", "status": "paused"}, "Ask the Portfolio owner to resume the Portfolio"),
+            ({"kind": "portfolio", "status": "killed"}, "Ask the Portfolio owner where this work belongs now"),
+        ],
+    )
+    def test_not_active_names_the_person_who_can_decide(self, place, who):
+        text = rules.refusal_message("A-1", [rules.NOT_ACTIVE], 1, place)
+        assert who in text
+
     def test_fixes_are_not_repeated(self):
         text = rules.refusal_message("A-1", [rules.NO_ASSIGNEE, rules.MANY_ASSIGNEES], 0, PORTFOLIO)
         assert text.count("give it exactly one owner".capitalize()) == 1
@@ -94,8 +167,12 @@ class TestModesAndMoments:
     def test_mode_resolution(self):
         assert rules.resolve_mode("enforce") == "enforce"
         assert rules.resolve_mode("inherit", "off") == "off"
-        assert rules.resolve_mode(None) == "guide"
-        assert rules.resolve_mode("nonsense", "nonsense") == "guide"
+        assert rules.resolve_mode("inherit", "guide") == "guide"
+        # the shipped default is off: nothing changes for a workspace until it opts in, and a
+        # mistyped setting falls back to off too
+        assert rules.DEFAULT_MODE == "off"
+        assert rules.resolve_mode(None) == "off"
+        assert rules.resolve_mode("nonsense", "nonsense") == "off"
 
     def test_entering_started_is_the_moment(self):
         assert rules.enters_active_work("unstarted", "started")
@@ -212,7 +289,12 @@ class TestLayerChecks:
 
     def test_portfolio_merge_problems(self):
         assert rules.portfolio_problems({"kind": None})[0]["code"] == "unclassified"
-        chain = {"kind": "portfolio", "merged_into": "b", "merged_into_kind": "portfolio", "merged_into_is_merged": True}
+        chain = {
+            "kind": "portfolio",
+            "merged_into": "b",
+            "merged_into_kind": "portfolio",
+            "merged_into_is_merged": True,
+        }
         assert rules.portfolio_problems(chain)[0]["code"] == "merge_chain"
 
     def test_cycle_sync(self):

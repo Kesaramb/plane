@@ -583,9 +583,13 @@ class Plan:
                 workspace.id,
                 DecisionKind.MERGE,
                 {"merged_into": [old_slug, new_slug]},
+                # The default note names no workspace: the duplicate's own members read its decisions
+                # and may not see the target (changes keeps the slugs, shown to PMO admins only).
                 str(e.get("notes") or "").strip()
                 or (
-                    f"Folded into {merge_target.name}." if merge_target else "No longer folded into another workspace."
+                    "Folded into its canonical Portfolio."
+                    if merge_target
+                    else "No longer folded into another workspace."
                 ),
             )
             self.change("portfolios", target, 'records a "merge" decision')

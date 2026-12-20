@@ -32,36 +32,62 @@ GATE_REASONS = (NO_ASSIGNEE, MANY_ASSIGNEES, NO_DUE_DATE, NOT_IN_PORTFOLIO, MERG
 OWNERSHIP = (NO_ASSIGNEE, MANY_ASSIGNEES, NO_DUE_DATE)
 
 MODES = ("off", "guide", "enforce")
-DEFAULT_MODE = "guide"
+# Fork addition: the instance default is "off", so deploying the PMO changes nothing for anyone.
+# Workspaces opt in one by one (PortfolioProfile.work_gate, set by the hierarchy plan for the pilot
+# portfolios) until an operator widens PMO_WORK_GATE. A mistyped setting also lands here: off.
+DEFAULT_MODE = "off"
 
 # The two moments work becomes active (audit §3: "cannot enter active work…"; §6.2: "before
 # any item enters an active cycle").
 START = "start"
 CYCLE = "cycle"
 
+# A program whose status is one of these takes no new active work. "done" is not one of them:
+# the outcome happened, and its projects carry on to their own finite end (a post-launch fix is
+# ordinary work, not a reason to reopen the program).
+CLOSED_PROGRAM = ("paused", "cancelled")
 
-def placement_violation(place, action=START):
+
+def _merged_before(created_at, merged_at):
+    """True when an item already existed when its workspace was folded into another one."""
+    if created_at is None:
+        return False  # not saved yet: new work
+    if merged_at is None:
+        return True  # the fold's time isn't known here: don't hold existing work against it
+    return created_at <= merged_at
+
+
+def placement_violation(place, action=START, created_at=None):
     """What, about where the item sits, stops it entering active work. None when nothing does.
 
-    place: {"kind", "merged_into", "status", "program_status"} (gate.place_context).
+    place: {"kind", "merged_into", "merged_at", "status", "program_status", "project_kind"}
+    (gate.place_context). created_at: when the item was created; None for one not saved yet.
+
     An unclassified workspace is not held against the item: the person starting work there
     usually can't classify it, so the PMO asks the workspace's admin instead (guide.py).
     A personal workspace is a private scratchpad (audit §2): starting a draft there is fine;
     putting it in a cycle is shared, committed work, which belongs in a Portfolio.
+    A duplicate folded into its canonical portfolio sends NEW work there. Work that was already
+    in it when it was folded is the canonical portfolio's now (the logical merge), so it is
+    judged like any other work: nobody can move it, and finishing it where it is is right.
+    Intake work counts once it is attached to a Portfolio or logged as approved ops (audit §5):
+    an intake workspace's project classified as an Ops Desk holds approved ops.
     """
     place = place or {}
     kind = place.get("kind")
-    if place.get("merged_into"):
+    if place.get("merged_into") and not _merged_before(created_at, place.get("merged_at")):
         return MERGED_DUPLICATE
     if kind is None:
         return None
     if kind == "personal":
         return NOT_IN_PORTFOLIO if action == CYCLE else None
+    if kind == "intake" and place.get("project_kind") == "ops":
+        return None
     if kind != "portfolio":
         return NOT_IN_PORTFOLIO
     if place.get("status") not in (None, "active"):
         return NOT_ACTIVE
-    if place.get("program_status") in ("paused", "cancelled", "done"):
+    if place.get("program_status") in CLOSED_PROGRAM:
         return NOT_ACTIVE
     return None
 
@@ -77,10 +103,11 @@ def ownership_violations(assignee_count, has_due_date):
     return found
 
 
-def gate_violations(assignee_count, has_due_date, place=None, action=START):
-    """What stops this item entering active work. Empty means it may."""
+def gate_violations(assignee_count, has_due_date, place=None, action=START, created_at=None):
+    """What stops this item entering active work. Empty means it may. created_at: see
+    placement_violation (pass the item's own; None for one not saved yet)."""
     found = ownership_violations(assignee_count, has_due_date)
-    where = placement_violation(place, action)
+    where = placement_violation(place, action, created_at=created_at)
     if where:
         found.append(where)
     return found
@@ -116,20 +143,33 @@ def describe(code, assignee_count=0, place=None):
         target = place.get("merged_into_name") or "its canonical Portfolio"
         return f"this workspace was folded into {target}, so new work belongs there"
     if code == NOT_ACTIVE:
-        if place.get("program_status") in ("paused", "cancelled", "done"):
+        if place.get("program_status") in CLOSED_PROGRAM:
             return f"its program is {place['program_status']}"
         return f"its Portfolio is {place.get('status') or 'not active'}"
     return code
 
 
-def fix_for(code):
+def fix_for(code, place=None):
+    """What to do about one violation, written to follow "…, then try again"."""
+    place = place or {}
+    if code == NOT_ACTIVE:
+        # Fork addition: name the person who can actually decide (routing.placement_decider asks
+        # the same one): the Program Lead for a closed program, the Portfolio owner otherwise.
+        if place.get("program_status") == "paused":
+            return "ask the Program Lead to resume the program"
+        if place.get("program_status") in CLOSED_PROGRAM:
+            return "ask the Program Lead whether the program should restart"
+        if place.get("status") == "paused":
+            return "ask the Portfolio owner to resume the Portfolio"
+        return "ask the Portfolio owner where this work belongs now"
+    if code == NOT_IN_PORTFOLIO and place.get("kind") == "intake":
+        return "create it in its client's Portfolio, or log it under an Ops Desk project if it's approved ops"
     return {
         NO_ASSIGNEE: "give it exactly one owner",
         MANY_ASSIGNEES: "give it exactly one owner",
         NO_DUE_DATE: "set a due date",
         NOT_IN_PORTFOLIO: "create it in its client's Portfolio",
         MERGED_DUPLICATE: "create it in the canonical Portfolio",
-        NOT_ACTIVE: "ask the Portfolio owner to resume it",
     }.get(code, "")
 
 
@@ -140,23 +180,41 @@ def join_words(parts):
     return ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
-def refusal_message(ref, violations, assignee_count=0, place=None, action=START):
-    """The text an enforcing workspace answers with. Says what is missing and what to do."""
+KEEP_WAYS_OUT = {
+    "progress": "move it out of progress",
+    "cycle": "take it out of the cycle",
+    "both": "move it out of progress and out of the cycle",
+}
+
+
+def _sentence(text):
+    """Upper-case only the first letter. str.capitalize() would lower-case the rest, and the
+    fixes name people and places ("the Program Lead", "an Ops Desk project")."""
+    return text[:1].upper() + text[1:]
+
+
+def refusal_message(ref, violations, assignee_count=0, place=None, action=START, active_in="progress"):
+    """The text an enforcing workspace answers with. Says what is missing and what to do.
+
+    action "keep" is an edit to work that is already active; active_in says why it is active
+    ("progress", "cycle" or "both"), so the way out offered is one that really works.
+    """
     reasons = join_words([describe(v, assignee_count, place) for v in violations])
     fixes = []
     for v in violations:
-        fix = fix_for(v)
+        fix = fix_for(v, place)
         if fix and fix not in fixes:
             fixes.append(fix)
     verb = {"cycle": "join a cycle", "keep": "lose that"}.get(action, "start")
     if action == "keep":
+        way_out = KEEP_WAYS_OUT.get(active_in, KEEP_WAYS_OUT["progress"])
         return (
             f"PMO entry gate: {ref} is active work, so it can't lose that — {reasons}. "
-            f"{join_words(fixes).capitalize()}, or move it out of progress first. (Rule: No Orphan Work)"
+            f"{_sentence(join_words(fixes))}, or {way_out} first. (Rule: No Orphan Work)"
         )
     return (
         f"PMO entry gate: {ref} can't {verb} yet — {reasons}. "
-        f"{join_words(fixes).capitalize()}, then try again. (Rule: No Orphan Work)"
+        f"{_sentence(join_words(fixes))}, then try again. (Rule: No Orphan Work)"
     )
 
 
@@ -375,7 +433,9 @@ def portfolio_problems(p):
         elif p.get("merged_into_kind") != "portfolio":
             out.append(_p("merged_into_not_portfolio", "Merged into a workspace that isn't a Portfolio."))
         elif p.get("merged_into_is_merged"):
-            out.append(_p("merge_chain", "Merged into a workspace that is itself merged: point it at the canonical one."))
+            out.append(
+                _p("merge_chain", "Merged into a workspace that is itself merged: point it at the canonical one.")
+            )
     if p.get("kind") == "portfolio" and not p.get("merged_into") and not p.get("owner"):
         out.append(_p("no_owner", "No owner in leadership for this Portfolio."))
     return out

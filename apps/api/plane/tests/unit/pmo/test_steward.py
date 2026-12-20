@@ -9,11 +9,12 @@ import datetime
 import io
 import json
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection
+from django.db import connection, connections
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -27,9 +28,12 @@ from plane.db.models import (
     NudgeLevel,
     PortfolioProfile,
     Program,
+    ProjectMember,
+    ProjectProfile,
+    Team,
     WorkspaceMember,
 )
-from plane.pmo import guide, steward
+from plane.pmo import guide, hierarchy, steward
 from plane.tests.unit.pmo import hierarchy_world as w
 
 DAY = datetime.timedelta(days=1)
@@ -166,7 +170,8 @@ class TestSilentAndOverdue:
         steward.run()
         nudge = Nudge.objects.get(key=f"silent:{issue.id}")
         assert nudge.user_id == acme.dev.id and nudge.title == f"Still on {ref(issue)}?"
-        assert [a["id"] for a in nudge.actions] == ["complete", "to_todo", "snooze", "open"]
+        # "Still on it" answers the question; the banner's own "Not now" is the snooze
+        assert [a["id"] for a in nudge.actions] == ["complete", "to_todo", "still_on_it", "open"]
 
     def test_recently_touched_work_is_not_silent(self, acme, today):
         w.item(acme.proj, "Edit the video", "started", owners=[acme.dev], due=today + 3 * DAY, silent_days=2)
@@ -246,7 +251,7 @@ class TestProjectsAndWorkspaces:
         steward.run()
         nudge = Nudge.objects.get(key=f"classify_project:{proj.id}")
         assert nudge.user_id == acme.dev.id
-        assert {a["value"] for a in nudge.actions if a["id"] == "set_project_kind"} == {"project", "ops"}
+        assert {a["value"] for a in nudge.actions if a["id"] == "set_project_kind"} == {"project", "ops", "folder"}
 
     def test_a_project_without_a_lead_goes_to_whoever_runs_the_workspace(self, acme):
         proj = w.project(acme.space, "Acme Ops", "OPS", lead=None, kind=None)
@@ -281,10 +286,12 @@ class TestProjectsAndWorkspaces:
 # 6. programs
 # ---------------------------------------------------------------------------------------
 def build_program(acme, today, reviewed=True):
-    """[BL]: two projects, Booking leading with a running BL-S1; Listing has no cycle yet."""
+    """[BL]: two projects, Booking leading with a running BL-S1; Listing has no cycle yet. One
+    handoff links them (Booking's checkout waits on Listing's feed), so cycles are the only gap."""
     booking = w.project(acme.space, "Booking", "BOOK", lead=acme.lead)
     listing = w.project(acme.space, "Listing", "LIST", lead=acme.lead)
     anchor = w.item(booking, "First booking confirmed")
+    w.relate(w.item(booking, "Checkout"), w.item(listing, "Listing feed", due=today + 5 * DAY))
     w.cycle(booking, acme.lead, today - DAY, today + 12 * DAY, "BL-S1")
     program = w.program(
         acme.space,
@@ -495,7 +502,8 @@ class TestEscalation:
     def test_not_before_a_day_has_passed(self, acme):
         issue = w.item(acme.proj, "Draft the brief", group="started", owners=[acme.dev])
         steward.run()
-        age(Nudge.objects.get(key=f"gate:{issue.id}"), hours=23)
+        # a day less the hour's slack (steward.ESCALATE_SLACK) is what the next daily run posts
+        age(Nudge.objects.get(key=f"gate:{issue.id}"), hours=22)
         assert steward.run()["escalated"] == 0
         assert not Notification.objects.exists()
 
@@ -593,6 +601,8 @@ class TestHousekeeping:
         # the most important first: two of the three gate gaps; the third and the overdue item wait
         assert open_keys(acme.dev) == sorted(f"gate:{issue.id}" for issue in gaps[:2])
         assert summary["held"] == 2
+        for nudge in Nudge.objects.all():
+            age(nudge, hours=24)  # tomorrow
         steward.run(per_user_cap=2)
         kinds = Nudge.objects.filter(user=acme.dev).values_list("kind", flat=True)
         assert sorted(kinds) == ["gate", "gate", "gate", "overdue"]
@@ -650,6 +660,489 @@ class TestHousekeeping:
             w.item(acme.proj, f"Quiet {n}", "started", owners=[acme.lead], due=today - DAY, silent_days=6)
             w.item(acme.proj, f"Orphan {n}", group="started")
         assert queries() == few
+
+
+# ---------------------------------------------------------------------------------------
+# 11. gaps only in where the work sits (F2 / D2)
+# ---------------------------------------------------------------------------------------
+class TestPlacementGaps:
+    @pytest.mark.parametrize("profile", [{"status": "paused"}, {"kind": "intake"}])
+    def test_the_card_goes_to_whoever_can_settle_it_and_never_to_an_inbox(self, acme, today, profile):
+        # Sam owns it and dated it: all that's wrong is where it sits, which Sam can't change
+        PortfolioProfile.objects.filter(workspace=acme.space).update(**profile)
+        issue = w.item(acme.proj, "Real work", group="started", owners=[acme.dev], due=today + 3 * DAY)
+        steward.run()
+        nudge = Nudge.objects.get(key=f"gate:{issue.id}")
+        assert nudge.user_id == acme.lead.id  # the Portfolio owner
+        assert not Nudge.objects.filter(user=acme.dev).exists()
+        age(nudge, hours=25)
+        summary = steward.run()
+        assert summary["escalated"] == 0 and not Notification.objects.exists()
+        nudge.refresh_from_db()
+        assert nudge.is_open and nudge.notified_at is None
+        assert steward.run(dry_run=True)["would_post"] == []
+
+    def test_with_an_owner_or_date_gap_too_the_owner_hears_only_about_that(self, acme):
+        PortfolioProfile.objects.filter(workspace=acme.space).update(status="paused")
+        issue = w.item(acme.proj, "Undated", group="started", owners=[acme.dev])
+        steward.run()
+        nudge = Nudge.objects.get(key=f"gate:{issue.id}")
+        assert nudge.user_id == acme.dev.id
+        assert "no due date" in nudge.message and "paused" not in nudge.message
+
+    def test_work_already_in_a_folded_duplicate_is_not_held_against_it(self, acme, today):
+        # folded after the item was made: it is the Portfolio's work now, not "new work" in a duplicate
+        stray = w.space(acme.lead, "acme-co", "Acme Co", merged_into=acme.space)
+        w.join(stray, acme.dev)
+        proj = w.project(stray, "Old board", "OLD", lead=acme.lead, members=[acme.dev])
+        issue = w.item(proj, "Started before the fold", group="started", owners=[acme.dev], due=today + 3 * DAY)
+        PortfolioProfile.objects.filter(workspace=stray).update(updated_at=timezone.now() + DAY)
+        steward.run()
+        assert not Nudge.objects.filter(key=f"gate:{issue.id}").exists()
+
+
+# ---------------------------------------------------------------------------------------
+# 12. one summary for a batch, not a card per item on top of it (F6)
+# ---------------------------------------------------------------------------------------
+class TestBatchSummaries:
+    def plan_sprint(self, acme, today):
+        sprint = w.cycle(acme.proj, acme.lead, today - DAY, today + 9 * DAY, "AC-S1")
+        items = [w.item(acme.proj, f"Task {n}", group="unstarted") for n in range(6)]
+        for item in items:
+            CycleIssue.objects.create(cycle=sprint, issue=item, project=acme.proj, workspace=acme.space)
+        guide.on_items_entered_cycle([str(i.id) for i in items], str(sprint.id), str(acme.lead.id), False)
+        return items
+
+    def test_the_planner_is_not_given_a_card_per_item_after_the_summary(self, acme, today):
+        self.plan_sprint(acme, today)
+        assert sorted(Nudge.objects.filter(user=acme.lead).values_list("kind", flat=True)) == [
+            "autofix",
+            "cycle_gaps",
+        ]
+        steward.run()
+        open_kinds = Nudge.objects.filter(user=acme.lead, resolved_at__isnull=True, dismissed_at__isnull=True)
+        assert sorted(open_kinds.values_list("kind", flat=True)) == ["autofix", "cycle_gaps"]
+        for nudge in Nudge.objects.all():
+            age(nudge, hours=25)
+        assert steward.run()["escalated"] == 0  # a summary is about no one item: it stays on the page
+
+    def test_a_snoozed_summary_snoozes_its_items_too(self, acme, today):
+        self.plan_sprint(acme, today)
+        guide.dismiss(Nudge.objects.get(user=acme.lead, kind="cycle_gaps"))
+        summary = steward.run()
+        assert not Nudge.objects.filter(kind="gate").exists()
+        assert summary["snoozed"] == 6
+
+
+# ---------------------------------------------------------------------------------------
+# 13. "Still on it" is an answer, not a snooze (F7 / D8)
+# ---------------------------------------------------------------------------------------
+class TestStillOnIt:
+    def test_the_answer_is_not_asked_again_nor_posted_to_the_inbox(self, acme, today):
+        issue = w.item(acme.proj, "Long edit", "started", owners=[acme.dev], due=today + 20 * DAY, silent_days=6)
+        steward.run()
+        nudge = Nudge.objects.get(key=f"silent:{issue.id}")
+        assert guide.act(nudge, acme.dev, "still_on_it").startswith("Noted.")
+        nudge.refresh_from_db()
+        assert nudge.resolved_at is not None and nudge.dismissed_at is None
+        Nudge.objects.filter(pk=nudge.pk).update(created_at=timezone.now() - 4 * DAY)  # days later
+        summary = steward.run()
+        assert summary["raised"] == 0 and summary["escalated"] == 0
+        assert not Nudge.objects.filter(key=f"silent:{issue.id}", resolved_at__isnull=True).exists()
+        assert not Notification.objects.exists()
+
+    def test_a_card_from_before_gets_the_button_that_answers(self, acme, today):
+        issue = w.item(acme.proj, "Long edit", "started", owners=[acme.dev], due=today + 20 * DAY, silent_days=6)
+        old = steward.raise_silent(issue, acme.dev.id)
+        legacy = [dict(a, id="snooze") if a["id"] == "still_on_it" else a for a in old.actions]
+        Nudge.objects.filter(pk=old.pk).update(actions=legacy)
+        steward.run()
+        old.refresh_from_db()
+        assert old.is_open and [a["id"] for a in old.actions] == ["complete", "to_todo", "still_on_it", "open"]
+
+    def test_a_card_from_before_gets_it_on_its_next_check_too(self, acme, today):
+        issue = w.item(acme.proj, "Long edit", "started", owners=[acme.dev], due=today + 20 * DAY, silent_days=6)
+        old = steward.raise_silent(issue, acme.dev.id)
+        legacy = [dict(a, id="snooze") if a["id"] == "still_on_it" else a for a in old.actions]
+        Nudge.objects.filter(pk=old.pk).update(actions=legacy)
+        old.refresh_from_db()
+        assert guide.refresh(old) is False
+        old.refresh_from_db()
+        assert [a["id"] for a in old.actions] == ["complete", "to_todo", "still_on_it", "open"]
+
+
+# ---------------------------------------------------------------------------------------
+# 14. "today" is where the team works, not the server's UTC date (C8 / O5 / D10)
+# ---------------------------------------------------------------------------------------
+class TestCalendar:
+    # the daily run fires at 23:07 UTC: already 04:37 the next morning at UTC+5:30
+    RUN_AT = datetime.datetime(2027, 1, 5, 23, 7, tzinfo=datetime.timezone.utc)
+    LOCAL_TODAY = datetime.date(2027, 1, 6)
+
+    def run_at_night(self, proj, dev):
+        due_yesterday = w.item(proj, "Was due yesterday there", owners=[dev], due=datetime.date(2027, 1, 5))
+        due_before = w.item(proj, "Was due two days ago there", owners=[dev], due=datetime.date(2027, 1, 4))
+        with mock.patch("django.utils.timezone.now", return_value=self.RUN_AT):
+            steward.run()
+        raised = {n.issue_id: n for n in Nudge.objects.filter(kind="overdue")}
+        return raised, due_yesterday, due_before
+
+    def test_the_projects_own_timezone_decides(self, acme):
+        proj = w.project(acme.space, "Acme India", "IND", lead=acme.lead, members=[acme.dev], tz="Asia/Kolkata")
+        raised, due_yesterday, due_before = self.run_at_night(proj, acme.dev)
+        assert due_yesterday.id in raised  # not a day late
+        dates = steward.offered_dates(raised[due_before.id])
+        assert dates[0] == self.LOCAL_TODAY.isoformat()  # "Due today" is today there, not yesterday
+
+    def test_a_project_left_at_utc_follows_the_pmos_calendar(self, acme, settings):
+        settings.PMO_TIME_ZONE = "Asia/Kolkata"
+        proj = w.project(acme.space, "Acme Default", "DEF", lead=acme.lead, members=[acme.dev], tz="UTC")
+        raised, due_yesterday, _ = self.run_at_night(proj, acme.dev)
+        assert due_yesterday.id in raised
+
+    def test_a_given_day_pins_every_project(self, acme, today):
+        proj = w.project(acme.space, "Acme Pacific", "PAC", lead=acme.lead, members=[acme.dev], tz="Pacific/Kiritimati")
+        issue = w.item(proj, "Due soon", owners=[acme.dev], due=today + DAY)
+        summary = steward.run(today=today + 2 * DAY, dry_run=True)
+        assert summary["today"] == (today + 2 * DAY).isoformat()
+        assert [row["key"] for row in summary["would_raise"]] == [f"overdue:{issue.id}"]
+
+
+# ---------------------------------------------------------------------------------------
+# 15. people who left; what a Program Lead is asked (S4, F12)
+# ---------------------------------------------------------------------------------------
+def leave(workspace, user):
+    WorkspaceMember.objects.filter(workspace=workspace, member=user).update(is_active=False)
+    ProjectMember.objects.filter(member=user, workspace=workspace).update(is_active=False)
+
+
+class TestPeopleWhoLeft:
+    def test_a_program_card_goes_to_the_portfolio_owner_when_its_lead_left(self, acme, today):
+        program, _, _ = build_program(acme, today)
+        Program.objects.filter(pk=program.pk).update(owner=acme.dev)
+        leave(acme.space, acme.dev)
+        steward.run()
+        nudge = Nudge.objects.get(key=f"program:{program.id}")
+        assert nudge.user_id == acme.lead.id
+        assert all(a["id"] != "sync_cycle" for a in nudge.actions)  # the sync button is the lead's own
+        assert not Nudge.objects.filter(user=acme.dev).exists()
+
+    def test_no_sync_button_for_a_lead_who_left(self, acme, today):
+        program, _, _ = build_program(acme, today)
+        Program.objects.filter(pk=program.pk).update(owner=acme.dev)
+        program.refresh_from_db()
+        assert any(a["id"] == "sync_cycle" for a in steward.raise_program(program, acme.dev.id).actions)
+        leave(acme.space, acme.dev)
+        Nudge.objects.all().delete()
+        assert all(a["id"] != "sync_cycle" for a in steward.raise_program(program, acme.dev.id).actions)
+
+    def test_a_stale_review_goes_to_a_workspace_admin_when_its_owner_left(self, acme):
+        PortfolioProfile.objects.filter(workspace=acme.space).update(owner=acme.dev, last_reviewed_at=None)
+        leave(acme.space, acme.dev)
+        steward.run()
+        nudge = Nudge.objects.get(key=f"review:{acme.space.id}")
+        assert nudge.user_id == acme.lead.id
+        assert guide.act(nudge, acme.lead, "mark_reviewed") == "Acme marked as reviewed."
+
+    def test_a_stale_program_sync_goes_to_a_workspace_admin_when_its_lead_left(self, acme, today):
+        program, _, _ = build_program(acme, today, reviewed=False)
+        Program.objects.filter(pk=program.pk).update(owner=acme.dev)
+        leave(acme.space, acme.dev)
+        steward.run()
+        assert Nudge.objects.get(key=f"review:program:{program.id}").user_id == acme.lead.id
+
+    def test_a_card_raised_before_they_left_is_closed_and_asked_of_the_next_person(self, acme):
+        PortfolioProfile.objects.filter(workspace=acme.space).update(owner=acme.dev, last_reviewed_at=None)
+        steward.run()
+        theirs = Nudge.objects.get(key=f"review:{acme.space.id}")
+        assert theirs.user_id == acme.dev.id
+        leave(acme.space, acme.dev)
+        steward.run()
+        theirs.refresh_from_db()
+        assert theirs.resolved_at is not None
+        assert open_keys(acme.lead) == [f"review:{acme.space.id}"]
+
+
+class TestProgramSyncSubjects:
+    def program(self, acme, today, anchor_due=None):
+        other = w.project(acme.space, "Acme GMB", "GMB", lead=acme.lead, members=[acme.dev])
+        anchor = w.item(acme.proj, "All live", owners=[acme.lead], due=anchor_due or today + 30 * DAY)
+        program = w.program(
+            acme.space,
+            "AC",
+            [acme.proj, other],
+            lead_project=acme.proj,
+            anchor=anchor,
+            owner=acme.lead,
+            last_reviewed_at=timezone.now(),
+        )
+        for project in (acme.proj, other):
+            w.cycle(project, acme.lead, today - DAY, today + 9 * DAY, "AC-S1")
+        return program, other
+
+    def test_the_lead_is_asked_about_missing_handoffs_as_the_rollup_shows_them(self, acme, today):
+        program, other = self.program(acme, today)
+        rolled = next(g for g in hierarchy.build_hierarchy()["programs"] if g["code"] == "AC")
+        assert [p["code"] for p in rolled["problems"]] == ["no_handoffs"]
+        problems, _ = steward.program_gaps(program)
+        assert [p["code"] for p in problems] == ["no_handoffs"]
+        steward.run()
+        nudge = Nudge.objects.get(key=f"program:{program.id}")
+        assert nudge.user_id == acme.lead.id and "No integration milestones" in nudge.message
+        assert nudge.actions[-1]["label"] == "Open the lead project"
+        # linking one project's output to the other settles it
+        w.relate(w.item(acme.proj, "Launch", due=today + 9 * DAY), w.item(other, "Listings live", due=today + DAY))
+        assert guide.refresh(nudge) is True
+
+    def test_late_handoffs_are_asked_about(self, acme, today):
+        program, other = self.program(acme, today)
+        w.relate(w.item(acme.proj, "Launch"), w.item(other, "Listings live", owners=[acme.dev], due=today - DAY))
+        problems, _ = steward.program_gaps(program)
+        assert [(p["code"], p["text"]) for p in problems] == [("handoffs_overdue", "1 handoff is overdue.")]
+        rolled = next(g for g in hierarchy.build_hierarchy()["programs"] if g["code"] == "AC")
+        assert [p["code"] for p in rolled["problems"]] == ["handoffs_overdue"]
+
+    def test_an_anchor_past_its_date_is_asked_about(self, acme, today):
+        program, other = self.program(acme, today, anchor_due=today - 2 * DAY)
+        w.relate(w.item(acme.proj, "Launch"), w.item(other, "Listings live", due=today + DAY))
+        problems, _ = steward.program_gaps(program)
+        assert [p["code"] for p in problems] == ["anchor_overdue"]
+        assert f"{today - 2 * DAY:%a %d %b}" in problems[0]["text"]
+        # the Program Sync's list says the same, in the same words
+        rolled = next(g for g in hierarchy.build_hierarchy()["programs"] if g["code"] == "AC")
+        assert [(p["code"], p["text"]) for p in rolled["problems"]] == [(p["code"], p["text"]) for p in problems]
+
+    def test_an_anchor_due_today_is_not_late_yet(self, acme, today):
+        program, other = self.program(acme, today, anchor_due=today)
+        w.relate(w.item(acme.proj, "Launch"), w.item(other, "Listings live", due=today + DAY))
+        assert steward.program_gaps(program)[0] == []
+        rolled = next(g for g in hierarchy.build_hierarchy()["programs"] if g["code"] == "AC")
+        assert rolled["problems"] == []
+
+    def test_bulk_and_one_by_one_agree(self, acme, today):
+        program, other = self.program(acme, today, anchor_due=today - DAY)
+        w.relate(w.item(acme.proj, "Launch"), w.item(other, "Listings live", due=today - DAY))
+        timing = steward.program_timing([program])[program.id]
+        assert timing == {"handoffs": 1, "late_handoffs": 1, "anchor_due": today - DAY}
+        assert steward.program_gaps(program) == steward.program_gaps(program, timing=timing)
+
+
+# ---------------------------------------------------------------------------------------
+# 16. finite projects past their end date (F13)
+# ---------------------------------------------------------------------------------------
+class TestLateProjects:
+    def late(self, acme, today, **profile):
+        fields = {"start_date": today - 40 * DAY, "target_date": today - 3 * DAY, **profile}
+        proj = w.project(acme.space, "Acme Web", "WEB", lead=acme.dev, **fields)
+        return proj
+
+    def test_its_lead_is_asked_for_a_new_end_date(self, acme, today):
+        proj = self.late(acme, today)
+        w.item(proj, "Contact page")
+        w.item(proj, "Footer", group="started", owners=[acme.dev], due=today + DAY)
+        steward.run()
+        nudge = Nudge.objects.get(key=f"project_late:{proj.id}")
+        assert nudge.user_id == acme.dev.id and nudge.kind == "project_late"
+        assert nudge.title == f"Acme Web was due to end {today - 3 * DAY:%a %d %b}"
+        assert "2 open items" in nudge.message
+        choices = [a["value"] for a in nudge.actions if a["id"] == "retarget_project"]
+        assert len(choices) == 3 and all(day > today.isoformat() for day in choices)
+        assert nudge.actions[-1]["id"] == "open"
+
+        assert guide.act(nudge, acme.dev, "retarget_project", choices[1]) == f"Acme Web now ends {choices[1]}."
+        assert ProjectProfile.objects.get(project=proj).target_date.isoformat() == choices[1]
+        decision = Decision.objects.get(project=proj)
+        assert decision.kind == "retarget" and decision.changes["target_date"][1] == choices[1]
+        nudge.refresh_from_db()
+        assert nudge.resolved_at is not None
+
+    def test_a_date_in_the_past_is_refused(self, acme, today):
+        proj = self.late(acme, today)
+        w.item(proj, "Contact page")
+        steward.run()
+        nudge = Nudge.objects.get(key=f"project_late:{proj.id}")
+        with pytest.raises(guide.ActionError, match="from today on"):
+            guide.act(nudge, acme.dev, "retarget_project", (today - DAY).isoformat())
+        assert not Decision.objects.exists()
+
+    def test_finishing_the_work_settles_it(self, acme, today):
+        proj = self.late(acme, today)
+        item = w.item(proj, "Contact page")
+        steward.run()
+        Issue.objects.filter(pk=item.pk).update(state=w.state(proj, "completed"))
+        assert steward.run()["resolved"] == 1
+        assert not Nudge.objects.filter(kind="project_late", resolved_at__isnull=True).exists()
+
+    @pytest.mark.parametrize(
+        "profile",
+        [{"kind": "ops"}, {"target_date": None}, {"deliverable": ""}],
+        ids=["ops desk", "no end date (asked by setup)", "setup gap (asked by setup)"],
+    )
+    def test_not_asked_where_it_doesnt_apply(self, acme, today, profile):
+        proj = self.late(acme, today)
+        ProjectProfile.objects.filter(project=proj).update(**profile)
+        w.item(proj, "Contact page")
+        steward.run()
+        assert not Nudge.objects.filter(kind="project_late").exists()
+
+    def test_not_asked_once_the_work_is_done(self, acme, today):
+        proj = self.late(acme, today)
+        w.item(proj, "Contact page", group="completed")
+        steward.run()
+        assert not Nudge.objects.filter(kind="project_late").exists()
+
+
+# ---------------------------------------------------------------------------------------
+# 17. the five core teams (F14)
+# ---------------------------------------------------------------------------------------
+class TestTeams:
+    def test_without_a_teams_workspace_the_pmo_admins_are_asked_once(self, acme):
+        admin = w.make_admin(w.person("pat", "Pat"))
+        steward.run()
+        nudge = Nudge.objects.get(kind="teams")
+        assert nudge.user_id == admin.id and nudge.title == "Set up the PMO's teams"
+        assert 'teams workspace "pmo"' in nudge.message and "Operations" in nudge.message
+        assert nudge.level == NudgeLevel.ACTION and nudge.issue_id is None
+        assert steward.run()["raised"] == 0  # one card, kept, not stacked
+
+    def test_missing_core_teams_and_teams_without_a_lead_in_one_card(self, acme):
+        admin = w.make_admin(w.person("pat", "Pat"))
+        home = w.space(admin, "pmo", "PMO", kind=None)
+        Team.objects.create(workspace=home, name="Engineering", lead=admin)
+        Team.objects.create(workspace=home, name="Design & Brand")
+        steward.run()
+        nudge = Nudge.objects.get(user=admin, kind="teams")
+        assert nudge.title == "The teams need 2 things" and nudge.workspace_id == home.id
+        assert "Content/Community, Growth/Outreach and Operations" in nudge.message
+        assert "No lead yet: Design & Brand." in nudge.message
+        assert nudge.actions == [{"id": "open", "label": "Open", "url": "/pmo/"}]
+
+    def test_settles_once_all_five_have_a_lead(self, acme):
+        admin = w.make_admin(w.person("pat", "Pat"))
+        home = w.space(admin, "pmo", "PMO", kind=None)
+        steward.run()
+        nudge = Nudge.objects.get(kind="teams")
+        for name in ("Engineering", "Design", "Content", "Growth", "Operations"):
+            Team.objects.create(workspace=home, name=name, lead=admin)
+        assert guide.refresh(nudge) is True
+        assert steward.run()["raised"] == 0
+
+    def test_nobody_is_asked_without_pmo_admins(self, acme):
+        steward.run()
+        assert not Nudge.objects.filter(kind="teams").exists()
+
+
+# ---------------------------------------------------------------------------------------
+# 18. the cap is per day, one run at a time, and the inbox hears after one day (O3, O4)
+# ---------------------------------------------------------------------------------------
+class TestDailyCapAndLock:
+    def test_a_second_run_the_same_day_tops_up_to_the_cap_only(self, acme):
+        for n in range(8):
+            w.item(acme.proj, f"Gap {n}", group="started", owners=[acme.dev])
+        assert steward.run()["raised"] == 5
+        again = steward.run()
+        assert again["raised"] == 0 and again["held"] == 3
+        for nudge in Nudge.objects.all():
+            age(nudge, hours=24)  # tomorrow
+        assert steward.run()["raised"] == 3
+
+    def test_cards_the_guide_raised_today_count_too(self, acme):
+        gaps = [w.item(acme.proj, f"Gap {n}", group="started", owners=[acme.dev]) for n in range(4)]
+        for issue in gaps[:3]:
+            guide.raise_gate_nudge(issue, receiver_id=acme.dev.id)
+        assert steward.run(per_user_cap=4)["raised"] == 1
+
+    def test_notices_dont_count(self, acme):
+        issue = w.item(acme.proj, "Gap", group="started", owners=[acme.dev])
+        for n in range(3):
+            guide.raise_nudge(acme.dev.id, f"note:{n}", "autofix", "Noted", level=NudgeLevel.INFO)
+        assert steward.run(per_user_cap=1)["raised"] == 1
+        assert open_keys(acme.dev)[0] == f"gate:{issue.id}"
+
+    def test_a_run_while_another_is_going_does_nothing_and_says_so(self, acme):
+        w.item(acme.proj, "Gap", group="started", owners=[acme.dev])
+        other = connections["default"].copy()
+        try:
+            with other.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_lock(%s)", [steward.RUN_LOCK])
+            summary = steward.run()
+            assert summary["ok"] is False and "still going" in summary["skipped"] and summary["raised"] == 0
+            assert not Nudge.objects.exists()
+            assert steward.run(dry_run=True)["raised"] == 1  # a preview writes nothing, so it may look
+        finally:
+            with other.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [steward.RUN_LOCK])
+            other.close()
+        assert steward.run()["raised"] == 1
+
+    def test_the_lock_is_let_go_after_a_run_even_when_it_fails(self, acme, monkeypatch):
+        monkeypatch.setattr(steward.Steward, "load", lambda self: 1 / 0)
+        assert steward.run()["ok"] is False
+        monkeypatch.undo()
+        w.item(acme.proj, "Gap", group="started", owners=[acme.dev])
+        assert steward.run()["raised"] == 1
+
+    def test_what_yesterdays_run_raised_is_posted_by_todays(self, acme):
+        issue = w.item(acme.proj, "Draft", group="started", owners=[acme.dev])
+        first = steward.Steward()
+        first.run()
+        assert Nudge.objects.get(key=f"gate:{issue.id}").created_at > first.now
+        tomorrow = steward.Steward()
+        tomorrow.now = first.now + datetime.timedelta(hours=24, milliseconds=20)  # same minute, a day on
+        assert tomorrow.run()["escalated"] == 1
+        assert Notification.objects.filter(receiver=acme.dev).count() == 1
+
+
+# ---------------------------------------------------------------------------------------
+# 19. admin folders (D9) and look-alike workspaces already settled (C6)
+# ---------------------------------------------------------------------------------------
+class TestSettledAnswers:
+    def test_an_admin_folder_is_not_asked_what_kind_of_work_it_is(self, acme):
+        proj = w.project(acme.space, "Invoices and Reports", "INV", lead=acme.dev, kind=None)
+        w.item(proj, "March invoices")
+        steward.run()
+        nudge = Nudge.objects.get(key=f"classify_project:{proj.id}")
+        Decision.objects.create(
+            workspace=acme.space, project=proj, kind="archive", changes={"folder": [None, True]}, decided_by=acme.dev
+        )
+        steward.run()
+        nudge.refresh_from_db()
+        assert nudge.resolved_at is not None
+        assert not Nudge.objects.filter(key=f"classify_project:{proj.id}", resolved_at__isnull=True).exists()
+        # and a workspace admin is asked to empty and archive it
+        assert Nudge.objects.get(key=f"folder:{proj.id}").user_id == acme.lead.id
+
+    def test_a_snoozed_folder_card_is_asked_again_once_the_snooze_lapses(self, acme):
+        proj = w.project(acme.space, "Invoices and Reports", "INV", lead=acme.dev, kind=None)
+        w.item(proj, "March invoices")
+        Decision.objects.create(
+            workspace=acme.space, project=proj, kind="archive", changes={"folder": [None, True]}, decided_by=acme.dev
+        )
+        folder = guide.raise_folder(proj)
+        guide.dismiss(folder)
+        assert steward.run()["snoozed"] == 1
+        Nudge.objects.filter(pk=folder.pk).update(dismissed_at=timezone.now() - guide.SNOOZE - DAY)
+        steward.run()
+        assert open_keys(acme.lead) == [f"folder:{proj.id}"]
+
+    def test_a_personal_namesake_is_not_asked_about_every_night(self, acme):
+        admin = w.make_admin(w.person("pat", "Pat"))
+        w.space(acme.lead, "nova", "Nova OS", owner=acme.lead, last_reviewed_at=timezone.now())
+        w.space(acme.dev, "novaos", "NovaOS", kind="personal")
+        for _ in range(3):
+            steward.run()
+            for nudge in Nudge.objects.filter(kind="duplicates", resolved_at__isnull=True):
+                guide.refresh(nudge)  # what the admin's next banner poll does
+        assert not Nudge.objects.filter(user=admin, kind="duplicates").exists()
+
+    def test_two_standing_portfolios_and_a_personal_namesake_still_ask_about_the_pair(self, acme):
+        admin = w.make_admin(w.person("pat", "Pat"))
+        w.space(acme.lead, "nova", "Nova OS", owner=acme.lead, last_reviewed_at=timezone.now())
+        w.space(acme.lead, "nova-os", "Nova-OS", owner=acme.lead, last_reviewed_at=timezone.now())
+        w.space(acme.dev, "novaos", "NovaOS", kind="personal")
+        steward.run()
+        nudge = Nudge.objects.get(user=admin, kind="duplicates")
+        assert guide.refresh(nudge) is False  # still a real question for the next poll too
 
 
 # ---------------------------------------------------------------------------------------

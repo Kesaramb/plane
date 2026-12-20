@@ -278,6 +278,29 @@ class Command(BaseCommand):
             "at": timezone.now().isoformat(),
         }
 
+    def _owners_after(self, project, users):
+        """The ids of these assignees who can own work in the project once this command has run.
+
+        Someone with no membership row is added below as a member, so they count. An existing row
+        is left as it is: a deactivated member is not quietly let back in, and a guest is not
+        promoted. So, as for gate.live_assignee_ids, only an active member (role 15 or more)
+        counts as a named owner.
+        """
+        from plane.db.models import ProjectMember
+        from plane.pmo.gate import MEMBER_ROLE
+
+        rows = {
+            row.member_id: row
+            for row in ProjectMember.objects.filter(
+                project=project, member_id__in=[u.id for u in users], deleted_at__isnull=True
+            )
+        }
+        return {
+            u.id
+            for u in users
+            if u.id not in rows or (rows[u.id].is_active and rows[u.id].role >= MEMBER_ROLE)
+        }
+
     def _work_item(self, p):
         from plane.db.models import (
             CycleIssue, EstimatePoint, Issue, IssueAssignee, ProjectMember, State, User,
@@ -334,14 +357,28 @@ class Command(BaseCommand):
                 options = list(cycles.order_by("-start_date").values_list("name", flat=True)[:8])
                 raise CommandError(f"no cycle matching '{cycle_ref}' in {project.name}; options: {options}")
             # Fork addition: going straight into a cycle is entering active work, so the PMO's
-            # "No Orphan Work" gate is asked before the item exists (plane/pmo/gate.py). Every
-            # assignee named here is made a project member below, so each one counts.
+            # "No Orphan Work" gate is asked before the item exists (plane/pmo/gate.py). It counts
+            # the assignees who will be able to own the item once this command has run (gate.
+            # live_assignee_ids counts the same way), not everyone named.
             from plane.pmo.gate import guard_new_item_in_cycle
 
+            owners = self._owners_after(project, assignees)
             refusal = guard_new_item_in_cycle(
-                cycle, project, len({u.id for u in assignees}), p.get("target_date") or None, f'"{name}"'
+                cycle,
+                project,
+                len(owners),
+                p.get("target_date") or None,
+                f'"{name}"',
+                state_group=state.group if state else None,
+                start_date=p.get("start_date") or None,
             )
             if refusal:
+                left_out = [u.display_name for u in assignees if u.id not in owners]
+                if left_out:
+                    refusal += (
+                        f" ({', '.join(left_out)} can't own work in {project.name} yet: a guest there, or no "
+                        "longer an active member. A project admin can change that in the project's members.)"
+                    )
                 raise CommandError(refusal)
 
         issue = Issue.objects.create(

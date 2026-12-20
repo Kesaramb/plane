@@ -48,7 +48,7 @@ from plane.db.models import (
 from plane.utils.cycle_transfer_issues import transfer_cycle_issues
 from plane.utils.host import base_host
 from plane.pmo import guide as pmo_guide
-from plane.pmo.gate import guard_cycle_add
+from plane.pmo.gate import NOT_IN_PROJECT, guard_cycle_add, not_in_project
 from .base import BaseAPIView
 from plane.bgtasks.webhook_task import model_activity
 from plane.utils.openapi.decorators import cycle_docs
@@ -933,6 +933,15 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
                     "code": "CYCLE_COMPLETED",
                     "message": "The Cycle has already been completed so no new issues can be added",
                 },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Fork addition: only this project's own live work items can join its cycles. Upstream
+        # links any id it is sent, and the PMO guide would then date an item in another project or
+        # workspace and describe it to someone who can't see it (plane/pmo/gate.py).
+        if not_in_project(project_id, issues):
+            return Response(
+                {"error": NOT_IN_PROJECT, "code": "WORK_ITEMS_NOT_IN_PROJECT", "message": NOT_IN_PROJECT},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

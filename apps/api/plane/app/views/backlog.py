@@ -9,23 +9,30 @@ import datetime
 import json
 import logging
 
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import Count, Exists, Max, OuterRef
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from plane.app.views.base import BaseAPIView
+from plane.app.views.pmo_guide import not_json
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.db.models import (
     CycleIssue,
+    Decision,
+    DecisionKind,
     EstimatePoint,
     FocusBlock,
     FocusOutcome,
     Issue,
     IssueAssignee,
+    PortfolioKind,
     PortfolioProfile,
     ProgramProject,
     ProjectMember,
+    ProjectProfile,
     State,
     User,
     Workspace,
@@ -336,13 +343,33 @@ def _places(items):
     workspace_ids = {i.workspace_id for i in items}
     project_ids = {i.project_id for i in items}
     profiles = {p.workspace_id: p for p in PortfolioProfile.objects.filter(workspace_id__in=workspace_ids)}
-    targets = {
-        p.merged_into_id for p in profiles.values() if p.merged_into_id and p.merged_into_id != p.workspace_id
-    }
+    folded = {ws: p for ws, p in profiles.items() if p.merged_into_id and p.merged_into_id != p.workspace_id}
+    targets = {p.merged_into_id for p in folded.values()}
     target_profiles = (
         {p.workspace_id: p for p in PortfolioProfile.objects.filter(workspace_id__in=targets)} if targets else {}
     )
     target_names = dict(Workspace.objects.filter(id__in=targets).values_list("id", "name")) if targets else {}
+    # when each duplicate was folded (gate.merged_at): only work created after it is "new work" there
+    merged_at = {ws: p.updated_at for ws, p in folded.items()}
+    if folded:
+        merged_at.update(
+            Decision.objects.filter(workspace_id__in=list(folded), kind=DecisionKind.MERGE)
+            .order_by()
+            .values("workspace_id")
+            .annotate(latest=Max("created_at"))
+            .values_list("workspace_id", "latest")
+        )
+    # an Ops Desk in an intake workspace holds approved ops; the kind decides nothing anywhere else
+    intake = {ws for ws, p in profiles.items() if p.kind == PortfolioKind.INTAKE}
+    project_kinds = (
+        dict(
+            ProjectProfile.objects.filter(
+                project_id__in=[i.project_id for i in items if i.workspace_id in intake]
+            ).values_list("project_id", "kind")
+        )
+        if intake
+        else {}
+    )
     programs = {}
     for link in ProgramProject.objects.filter(
         project_id__in=project_ids, program__deleted_at__isnull=True
@@ -359,18 +386,23 @@ def _places(items):
             "merged_into": None,
             "merged_into_name": None,
             "merged_into_kind": None,
+            "merged_at": None,
             "program_status": None,
             "program_code": None,
+            "project_kind": None,
         }
-        if profile and profile.merged_into_id and profile.merged_into_id != profile.workspace_id:
+        if workspace_id in folded:
             target = target_profiles.get(profile.merged_into_id)
             place["merged_into"] = str(profile.merged_into_id)
             place["merged_into_kind"] = target.kind if target and not target.merged_into_id else None
             place["merged_into_name"] = target_names.get(profile.merged_into_id)
+            place["merged_at"] = merged_at.get(workspace_id)
         program = programs.get(project_id)
         if program:
             place["program_status"] = program.status
             place["program_code"] = program.code
+        if workspace_id in intake:
+            place["project_kind"] = project_kinds.get(project_id)
         place["in_portfolio"] = rules.in_portfolio(place["kind"], place["merged_into_kind"])
         place["mode"] = rules.resolve_mode(profile.work_gate if profile else None, default)
         places[(workspace_id, project_id)] = place
@@ -396,14 +428,20 @@ def _pmo_needs(items):
             continue
         cycle = cycles.get(issue.id)
         count = owners.get(issue.id, 0)
-        codes = rules.gate_violations(count, bool(issue.target_date), place, rules.CYCLE if cycle else rules.START)
+        action = rules.CYCLE if cycle else rules.START
+        codes = rules.gate_violations(count, bool(issue.target_date), place, action, created_at=issue.created_at)
         needs = []
         for code in codes:
             need = {"code": code, "text": rules.describe(code, count, place)}
             if code == rules.MANY_ASSIGNEES:
                 need["count"] = count
             needs.append(need)
-        found[issue.id] = {"needs": needs, "cycle_end": guide.cycle_last_day(cycle)}
+        # The cycle's last day, read on the project's calendar (guide.cycle_last_day), is offered as a
+        # due date only when it can be saved: never before the item's own start date.
+        end = guide.cycle_last_day(cycle)
+        if end and issue.start_date and end < issue.start_date:
+            end = None
+        found[issue.id] = {"needs": needs, "cycle_end": end}
     return found
 
 
@@ -724,6 +762,13 @@ class CompleteQuestEndpoint(BaseAPIView):
         )
 
 
+class QuestDueThrottle(UserRateThrottle):
+    """People set a due date a few times a minute at most; this only stops a stuck script."""
+
+    scope = "pmo_quest_due"
+    rate = "60/minute"
+
+
 class SetQuestDueEndpoint(BaseAPIView):
     """Give an item a due date with one click from the Quest Board: {"date": "YYYY-MM-DD"}.
 
@@ -732,9 +777,18 @@ class SetQuestDueEndpoint(BaseAPIView):
     chip that names the gap. Anyone who may edit the item's work may set it — an active project
     member, not a guest, as for the guide's own "Due Friday" button — and it is written exactly as
     that button writes it (guide._set_due), so the item's history shows who set it.
+
+    Fork addition: JSON only and rate-limited, like the guide's buttons (app/views/pmo_guide.py):
+    it writes someone's work with their session cookie, and a cross-site form can't send JSON.
     """
 
+    parser_classes = [JSONParser]
+    throttle_classes = [QuestDueThrottle]
+
     def post(self, request, issue_id):
+        refused = not_json(request)
+        if refused:
+            return refused
         issue = Issue.issue_objects.filter(id=issue_id).select_related("project", "workspace").first()
         if not issue:
             return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)

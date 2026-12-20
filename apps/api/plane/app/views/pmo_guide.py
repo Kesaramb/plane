@@ -25,8 +25,8 @@ from plane.db.models import Nudge
 from plane.pmo import guide
 
 # How often the banner asks. Every open, visible tab polls, so the list endpoint is built to cost
-# a few queries in the steady state (with throttle=True, guide.open_nudges re-checks each nudge at
-# most once a minute).
+# a few queries in the steady state (with throttle=True, guide.open_nudges re-checks a nudge only
+# when its item or project changed since the last check, or every guide.RECHECK_AFTER, 15 minutes).
 POLL_SECONDS = 30
 
 
@@ -46,10 +46,11 @@ def _not_found():
     return Response({"error": "That nudge isn't here any more."}, status=status.HTTP_404_NOT_FOUND)
 
 
-def _not_json(request):
+def not_json(request):
     """A cross-site HTML form can post here with the person's cookie, but only form-encoded or
     plain text, even with an empty body; the cards always send JSON. So anything else is refused
-    before it is looked at (session auth in this fork skips Django's CSRF check)."""
+    before it is looked at (session auth in this fork skips Django's CSRF check). The fork's other
+    session-authed PMO writes (decisions, the Quest Board's due date) use the same guard."""
     if (request.content_type or "").split(";")[0].strip().lower() == "application/json":
         return None
     return Response({"error": "Send JSON."}, status=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE)
@@ -88,7 +89,7 @@ class PmoNudgeActEndpoint(BaseAPIView):
     throttle_classes = [NudgeActionThrottle]
 
     def post(self, request, pk):
-        refused = _not_json(request)
+        refused = not_json(request)
         if refused:
             return refused
         nudge = _own_nudge(request, pk)
@@ -113,7 +114,7 @@ class PmoNudgeDismissEndpoint(BaseAPIView):
     throttle_classes = [NudgeActionThrottle]
 
     def post(self, request, pk):
-        refused = _not_json(request)
+        refused = not_json(request)
         if refused:
             return refused
         nudge = _own_nudge(request, pk)

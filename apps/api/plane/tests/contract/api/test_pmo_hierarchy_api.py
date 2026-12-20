@@ -3,9 +3,10 @@
 import uuid
 
 import pytest
+from django.test import override_settings
 from rest_framework import status
 
-from plane.db.models import APIToken, Decision, PortfolioProfile
+from plane.db.models import APIToken, Decision, PortfolioProfile, Team, TeamMember
 from plane.tests.unit.pmo import hierarchy_world as w
 
 HIERARCHY = "/api/v1/pmo/hierarchy/"
@@ -64,6 +65,30 @@ class TestHierarchyAPI:
         assert "Orchid" not in str(data)
         narrowed = api_key_client.get(HIERARCHY, {"workspace": "orchid"})
         assert narrowed.status_code == status.HTTP_404_NOT_FOUND
+
+    @override_settings(PMO_TEAMS_WORKSPACE="pmo")
+    def test_a_workspace_token_is_never_the_pmo_admin(self, api_key_client, api_token, world, create_user):
+        # A token issued for one workspace is handed to that workspace's integrations: it reads that
+        # workspace as a member would, never the PMO's own view (the teams and who is on them).
+        w.make_admin(create_user)
+        home = w.space(create_user, "pmo", "PMO", kind=None)
+        dana = w.person("dana_staff", "Dana")
+        team = Team.objects.create(name="Engineering", workspace=home, lead=dana)
+        TeamMember.objects.create(team=team, member=dana, workspace=home)
+        api_token.workspace = world["acme"]
+        api_token.save()
+
+        response = api_key_client.get(HIERARCHY)
+
+        data = response.json()
+        assert data["scope"] == {"admin": False, "workspaces": 1}
+        assert data["teams"] == [] and data["team_coverage"]["visible"] is False
+        assert "dana_staff" not in response.content.decode()
+        # the same admin's token for no one workspace is the PMO's view
+        api_token.workspace = None
+        api_token.save()
+        everything = api_key_client.get(HIERARCHY).json()
+        assert everything["scope"]["admin"] is True and [t["name"] for t in everything["teams"]] == ["Engineering"]
 
 
 @pytest.mark.contract

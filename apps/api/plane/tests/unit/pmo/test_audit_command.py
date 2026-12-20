@@ -14,8 +14,8 @@ from django.core.management import CommandError, call_command
 from django.test import override_settings
 from django.utils import timezone
 
-from plane.db.models import PortfolioProfile, Project, ProjectProfile, Workspace
-from plane.pmo import rules
+from plane.db.models import Decision, Issue, PortfolioProfile, Project, ProjectProfile, Workspace
+from plane.pmo import audit, rules
 from plane.tests.pmo_guide_world import Quiet
 from plane.tests.unit.pmo import hierarchy_world as w
 
@@ -76,6 +76,18 @@ def suggest_json(*flags):
     out = io.StringIO()
     call_command("pmo_hierarchy", "suggest", *flags, stdout=out)
     return json.loads(out.getvalue())
+
+
+def _answer_folder(project, user):
+    """The "An admin folder" answer, as the guide keeps it (guide._mark_folder)."""
+    return Decision.objects.create(
+        workspace_id=project.workspace_id,
+        project=project,
+        kind="archive",
+        note="The lead says this is an admin folder, not a project.",
+        changes={"folder": [None, True]},
+        decided_by=user,
+    )
 
 
 def by_slug(rows):
@@ -176,6 +188,17 @@ class TestAuditJson:
         projects = {p["identifier"]: p["suggested_kind"] for p in c["unclassified_projects"]}
         assert projects["WEB"] == "project" and projects["ADMIN"] == "folder"
 
+    def test_overdue_is_on_each_projects_calendar(self, world):
+        # A due date is a calendar date: "overdue" is read on the project's own today (its time zone),
+        # not the server's. These two zones are 25 hours apart.
+        west = rules.local_today("Pacific/Pago_Pago")
+        east = rules.local_today("Pacific/Kiritimati")
+        Project.objects.filter(id=world["web"].id).update(timezone="Pacific/Pago_Pago")
+        Issue.objects.filter(name="Site task 2").update(target_date=west)  # due today in the west
+        Project.objects.filter(id=world["admin"].id).update(timezone="Pacific/Kiritimati")
+        Issue.objects.filter(name="Invoice 1").update(target_date=east - datetime.timedelta(days=1))
+        assert audit_json()["baseline"]["items"]["overdue"] == 1
+
     def test_classified_things_leave_the_lists(self, world):
         PortfolioProfile.objects.create(workspace=world["acme"], kind="portfolio")
         ProjectProfile.objects.create(project=world["web"], kind="project")
@@ -254,6 +277,28 @@ class TestSuggest:
             "Growth/Outreach",
             "Operations",
         ]
+
+    def test_an_admin_folder_answer_is_proposed_for_archiving(self, world):
+        # "Booking Site" reads like a project; the person who answered the PMO said otherwise.
+        _answer_folder(world["web"], world["lead"])
+        projects = {p["project"]: p for p in suggest_json()["projects"]}
+        assert projects["WEB"]["kind"] == "folder" and projects["WEB"]["_why"] == audit.MARKED_FOLDER
+        assert "2 open items" in projects["WEB"]["_check"]
+        folders = {p["identifier"]: p for p in audit_json()["classification"]["folder_like_projects"]}
+        assert folders["WEB"]["reason"] == audit.MARKED_FOLDER
+
+    def test_the_answer_outranks_an_earlier_classification(self, world):
+        profile = ProjectProfile.objects.create(project=world["web"], kind="project")
+        ProjectProfile.objects.filter(pk=profile.pk).update(updated_at=timezone.now() - datetime.timedelta(days=2))
+        _answer_folder(world["web"], world["lead"])
+        assert {p["project"]: p["kind"] for p in suggest_json()["projects"]}["WEB"] == "folder"
+
+    def test_a_later_classification_outranks_the_answer(self, world):
+        answer = _answer_folder(world["web"], world["lead"])
+        Decision.objects.filter(pk=answer.pk).update(created_at=timezone.now() - datetime.timedelta(days=2))
+        ProjectProfile.objects.create(project=world["web"], kind="project")
+        assert "WEB" not in {p["project"] for p in suggest_json()["projects"]}
+        assert "WEB" not in {p["identifier"] for p in audit_json()["classification"]["folder_like_projects"]}
 
     def test_a_shared_prefix_is_offered_as_a_program_to_consider(self, world):
         Project.objects.filter(identifier="WEB").update(name="[AC] Booking Site")

@@ -60,9 +60,9 @@ class TestRechecks:
         assert [n.pk for n in shown] == [nudge.pk] and total == 1
         assert checks == []
 
-    def test_after_a_minute_it_is(self, project, lead, checks):
+    def test_after_the_recheck_interval_it_is(self, project, lead, checks):
         nudge = gate_nudge(project, lead)
-        world.age(nudge, seconds=61)
+        world.age(nudge)
         guide.open_nudges(lead, throttle=True)
         assert checks == [nudge.pk]
         # and the check counts as the last one: the next poll doesn't repeat it
@@ -86,7 +86,8 @@ class TestRechecks:
     def test_one_poll_rechecks_a_bounded_batch_oldest_first(self, project, lead, checks):
         nudges = [gate_nudge(project, lead, name=f"Task {n}") for n in range(guide.RECHECK_BATCH + 4)]
         for n, nudge in enumerate(nudges):
-            world.age(nudge, seconds=600 - n)  # the first raised was checked longest ago
+            # the first raised was checked longest ago
+            world.age(nudge, seconds=guide.RECHECK_AFTER.total_seconds() + 600 - n)
         guide.open_nudges(lead, throttle=True)
         assert checks == [n.pk for n in nudges[: guide.RECHECK_BATCH]]
         checks.clear()

@@ -10,13 +10,14 @@
 # take away its only owner or its due date is the same gap arriving by another door.
 #
 # THREE MODES, CHOSEN PER WORKSPACE (PortfolioProfile.work_gate, default PMO_WORK_GATE)
-#   off      nothing happens.
+#   off      nothing happens. The instance default, so deploying changes nothing until a
+#            workspace opts in (the hierarchy plan sets it for the pilot portfolios).
 #   guide    nothing is refused. After the change is saved, the PMO fills what it safely can
-#            and asks for the rest in a nudge (guide.py). The default.
+#            and asks for the rest in a nudge (guide.py). Where a workspace should start.
 #   enforce  as guide, and a change that would leave a gap the PMO can't fill is refused
 #            with a message that says exactly what is missing.
 #
-# WHY GUIDE IS THE DEFAULT
+# WHY GUIDE COMES BEFORE ENFORCE
 # Plane's web UI throws away the server's error text and shows "Failed to update work item"
 # (apps/web/core/components/issues/issue-detail/root.tsx), and this fork does not rebuild the
 # web bundle. A refusal on its own therefore reads as a bug, which is how the fork's earlier
@@ -25,7 +26,9 @@
 # to enforce only after guiding has made the rule familiar. Two known rough edges under
 # enforce, both from the web UI we don't rebuild: quick-add inside a cycle creates the item
 # and then adds it in a second request, so a refused add leaves the new item outside the
-# cycle; and the cycle "add existing" toast says "please try again".
+# cycle; and the cycle "add existing" toast says "please try again". Handing active work to
+# someone else works: the web picker adds the new owner first (one click per request), and a
+# second owner on an item that had exactly one is let through for that, then asked about.
 #
 # WHAT IS FILLED AUTOMATICALLY, AND WHY ONLY THIS
 #   started with nobody assigned      → the person who started it. Starting work is claiming it.
@@ -34,6 +37,9 @@
 #                                       doing the work).
 #   put in a cycle with no due date   → the cycle's last day. That is already the promise a
 #                                       cycle makes about its items.
+# Enforce lets these two gaps through only when the fill will really happen: the autofix setting
+# is on and the guide is running (PMO_GUIDE_ENABLED). With the guide switched off, nothing would
+# fill them, so enforce refuses them like any other gap.
 # Never filled: which of several assignees owns it, a due date for an item outside a cycle (any
 # date we picked would be a guess), and the workspace (Plane can't move items). Those are asked.
 #
@@ -48,6 +54,9 @@
 # being edited to "started" (no single item is being acted on), and Plane's onboarding seed.
 # Items that become active only because an upcoming cycle's start date passes are caught by
 # the daily steward (steward.py), since no request happens at that moment.
+import datetime
+import uuid
+
 from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
@@ -55,12 +64,15 @@ from rest_framework import serializers
 
 from plane.db.models import (
     CycleIssue,
+    Decision,
+    DecisionKind,
     Issue,
     IssueAssignee,
     PortfolioProfile,
     ProgramProject,
     Project,
     ProjectMember,
+    ProjectProfile,
     State,
     Workspace,
 )
@@ -79,12 +91,46 @@ def autofix_enabled():
     return bool(getattr(settings, "PMO_GUIDE_AUTOFIX", True))
 
 
+def autofix_will_run():
+    """Whether the two safe gaps (owner on start, due date in a cycle) will really be filled.
+
+    Fork addition: enforce lets those gaps through on the promise that the guide fills them a few
+    seconds later. That promise only holds when the autofix setting is on AND the guide is
+    running: with PMO_GUIDE_ENABLED=0 no moment runs, so waiving the gap would leave unowned or
+    undated work in an enforcing workspace. Then enforce refuses it like any other gap.
+    """
+    from . import guide  # local: guide imports this module
+
+    return autofix_enabled() and guide.guidance_enabled()
+
+
+def workspace_mode(workspace_id):
+    """The gate mode in force in one workspace, in one small query. Checked first on every write,
+    so a workspace that hasn't opted in (or only guides) pays almost nothing for the PMO."""
+    own = PortfolioProfile.objects.filter(workspace_id=workspace_id).values_list("work_gate", flat=True).first()
+    return rules.resolve_mode(own, default_mode())
+
+
+def merged_at(profile):
+    """When a folded duplicate was folded: the latest "merge" decision recorded for it, else the
+    last time its profile changed. Work created before then is not "new work" (rules.py)."""
+    decided = (
+        Decision.objects.filter(workspace_id=profile.workspace_id, kind=DecisionKind.MERGE)
+        .order_by("-created_at")
+        .values_list("created_at", flat=True)
+        .first()
+    )
+    return decided or profile.updated_at
+
+
 def place_context(workspace_id, project_id=None):
     """Where work sits in the hierarchy, and the gate mode in force there.
 
-    {kind, status, merged_into, merged_into_name, merged_into_kind, program_status, program_code,
-     in_portfolio, mode}. Read with .filter(), never a reverse one-to-one accessor: profiles
-    soft-delete, and only the live row counts.
+    {kind, status, merged_into, merged_into_name, merged_into_kind, merged_at, program_status,
+     program_code, project_kind, in_portfolio, mode}. Read with .filter(), never a reverse
+    one-to-one accessor: profiles soft-delete, and only the live row counts.
+    project_kind is only looked up in an intake workspace, the one place it decides anything
+    (an Ops Desk there holds approved ops).
     """
     profile = PortfolioProfile.objects.filter(workspace_id=workspace_id).first()
     place = {
@@ -93,8 +139,10 @@ def place_context(workspace_id, project_id=None):
         "merged_into": None,
         "merged_into_name": None,
         "merged_into_kind": None,
+        "merged_at": None,
         "program_status": None,
         "program_code": None,
+        "project_kind": None,
     }
     if profile and profile.merged_into_id and profile.merged_into_id != profile.workspace_id:
         target = PortfolioProfile.objects.filter(workspace_id=profile.merged_into_id).first()
@@ -103,6 +151,7 @@ def place_context(workspace_id, project_id=None):
         place["merged_into_name"] = (
             Workspace.objects.filter(id=profile.merged_into_id).values_list("name", flat=True).first()
         )
+        place["merged_at"] = merged_at(profile)
     if project_id:
         link = (
             ProgramProject.objects.filter(project_id=project_id, program__deleted_at__isnull=True)
@@ -112,6 +161,10 @@ def place_context(workspace_id, project_id=None):
         if link:
             place["program_status"] = link.program.status
             place["program_code"] = link.program.code
+        if place["kind"] == "intake":
+            place["project_kind"] = (
+                ProjectProfile.objects.filter(project_id=project_id).values_list("kind", flat=True).first()
+            )
     place["in_portfolio"] = rules.in_portfolio(place["kind"], place["merged_into_kind"])
     place["mode"] = rules.resolve_mode(profile.work_gate if profile else None, default_mode())
     return place
@@ -182,7 +235,9 @@ def evaluate(issue, ctx=None, assignee_ids=None, target_date=_UNSET, action=None
     if action is None:
         action = rules.CYCLE if live_cycle(issue.id) else rules.START
     return {
-        "violations": rules.gate_violations(len(assignees), bool(due), ctx, action),
+        "violations": rules.gate_violations(
+            len(assignees), bool(due), ctx, action, created_at=getattr(issue, "created_at", None)
+        ),
         "assignee_ids": assignees,
         "workspace_kind": ctx["kind"],
         "mode": ctx["mode"],
@@ -201,7 +256,28 @@ def default_state(project_id):
 
 
 def can_autoassign(actor_id, via_api, project_id):
-    return autofix_enabled() and actor_id is not None and not via_api and is_member(actor_id, project_id)
+    """Whether the person starting an unowned item will be made its owner (see the top note)."""
+    return actor_id is not None and not via_api and autofix_will_run() and is_member(actor_id, project_id)
+
+
+def _as_date(value):
+    """A date from a date or an ISO string (the PMO's commands pass dates as text)."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if value is None or isinstance(value, datetime.date):
+        return value
+    try:
+        return datetime.date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def can_autodate(cycle_end, start_date=None):
+    """Whether the guide will give an undated item the cycle's last day: the autofix runs, the
+    cycle has an end, and the item doesn't start after it (the guide never sets a due date before
+    the start date). Only then may enforce let an undated item into a cycle."""
+    start = _as_date(start_date)
+    return bool(cycle_end) and (start is None or start <= cycle_end) and autofix_will_run()
 
 
 def _refuse(actor_id, project, issue, message, violations):
@@ -217,39 +293,62 @@ def guard_issue_write(serializer, attrs, assignee_field):
     By then Plane has narrowed the assignees to active project members, so this sees what would
     actually be saved. App API: field "assignee_ids"; public API: "assignees".
 
-    In every mode it notes the item's ownership before an assignee edit (`_pmo_before`), so the
-    guide can tell an edit that opens a gap from one that leaves an old gap alone. Refusing is
-    for enforce mode only.
+    Wherever the gate is on, it notes the item's ownership before an assignee edit
+    (`_pmo_before`), so the guide can tell an edit that opens a gap from one that leaves an old
+    gap alone. Refusing is for enforce mode only.
+
+    Fork addition (cost): every issue write passes through here, so the cheap answers come
+    first. An edit that changes neither the state, the owners nor the due date returns at once;
+    otherwise one lookup of the workspace's mode decides whether anything more is read. The item's
+    state and due date before the write are noted on the instance (`_pmo_prev`, `_pmo_mode`), so
+    the signals that follow the save don't read them back (signals.py).
     """
     instance = serializer.instance
-    if instance is not None and assignee_field in attrs:
-        instance._pmo_before = {"assignee_count": len(live_assignee_ids(instance.id, instance.project_id))}
-
     project_id = instance.project_id if instance is not None else serializer.context.get("project_id")
     if not project_id:
         return attrs
 
-    if attrs.get("state") is not None:
-        new_state = attrs["state"]
-    elif instance is not None and instance.state_id:
-        new_state = instance.state
-    else:
-        new_state = default_state(project_id)
-    previous = _group(instance.state) if instance is not None and instance.state_id else None
-    entering = rules.enters_active_work(previous, _group(new_state))
+    new_state = attrs.get("state")
+    moves = new_state is not None and (instance is None or new_state.id != instance.state_id)
     touches_ownership = assignee_field in attrs or "target_date" in attrs
-    if not entering and not touches_ownership:
+    if instance is not None:
+        instance._pmo_prev = {"state_id": instance.state_id, "target_date": instance.target_date}
+        if not moves and not touches_ownership:
+            return attrs  # e.g. a name or description edit: nothing the gate looks at changes
+
+    workspace_id = instance.workspace_id if instance is not None else serializer.context.get("workspace_id")
+    if not workspace_id:
+        workspace_id = Project.objects.filter(pk=project_id).values_list("workspace_id", flat=True).first()
+    mode = workspace_mode(workspace_id) if workspace_id else "off"
+    if instance is not None:
+        instance._pmo_mode = mode
+    if mode == "off":
+        return attrs
+
+    # what the item will hold once saved
+    given = list(attrs[assignee_field]) if attrs.get(assignee_field) is not None else None
+    count_before = None
+    if instance is not None and assignee_field in attrs:
+        count_before = len(live_assignee_ids(instance.id, project_id))
+        instance._pmo_before = {"assignee_count": count_before, "assignee_count_after": len(set(given or []))}
+    if mode != "enforce":
         return attrs
 
     project = Project.objects.filter(pk=project_id).select_related("workspace").first()
     if project is None:
         return attrs
-    ctx = place_context(project.workspace_id, project_id)
-    if ctx["mode"] != "enforce":
+    previous = None
+    if instance is not None and instance.state_id:
+        previous = _group(instance.state)  # the state before this write: the serializer hasn't saved yet
+        instance._pmo_prev["state__group"] = previous
+    if new_state is None:
+        new_state = instance.state if instance is not None and instance.state_id else default_state(project_id)
+    new_group = _group(new_state)
+    entering = rules.enters_active_work(previous, new_group)
+    if not entering and not touches_ownership:
         return attrs
 
-    # what the item will hold once saved
-    given = list(attrs[assignee_field]) if attrs.get(assignee_field) is not None else None
+    ctx = place_context(project.workspace_id, project_id)
     if given:
         assignees = given
     elif instance is not None:
@@ -265,7 +364,8 @@ def guard_issue_write(serializer, attrs, assignee_field):
     actor_id, via_api = guide.current_actor()
     if entering:
         action = rules.CYCLE if instance is not None and live_cycle(instance.id) else rules.START
-        violations = rules.gate_violations(len(assignees), bool(due), ctx, action)
+        created_at = instance.created_at if instance is not None else None
+        violations = rules.gate_violations(len(assignees), bool(due), ctx, action, created_at=created_at)
         # An unowned item started by a member is not refused: the guide makes the starter its owner.
         if rules.NO_ASSIGNEE in violations and can_autoassign(actor_id, via_api, project_id):
             violations.remove(rules.NO_ASSIGNEE)
@@ -275,15 +375,29 @@ def guard_issue_write(serializer, attrs, assignee_field):
             _refuse(actor_id, project, instance, message, violations)
         return attrs
 
-    # already active work: refuse only an edit that opens an ownership gap it didn't have
-    if instance is None or _group(new_state) not in rules.OPEN_GROUPS:
+    # Already active work: refuse only an edit that opens an ownership gap it didn't have — and
+    # only if the item is still active work once this write is saved. Moving it out of progress
+    # and unassigning it in one request is exactly what the refusal below suggests doing.
+    if instance is None or new_group not in rules.OPEN_GROUPS:
         return attrs
-    if previous != rules.STARTED and not live_cycle(instance.id):
+    started = new_group == rules.STARTED
+    in_cycle = live_cycle(instance.id) is not None
+    if not started and not in_cycle:
         return attrs
-    before = rules.ownership_violations(len(live_assignee_ids(instance.id, project_id)), bool(instance.target_date))
+    if count_before is None:
+        count_before = len(live_assignee_ids(instance.id, project_id))
+    before = rules.ownership_violations(count_before, bool(instance.target_date))
     broken = rules.newly_broken(before, rules.ownership_violations(len(assignees), bool(due)))
+    if broken == [rules.MANY_ASSIGNEES] and count_before == 1:
+        # Plane's web picker hands work over one click per request: add the new owner, then
+        # remove the old one. Refusing the first step would make reassignment impossible, so a
+        # second owner is let through here and the guide asks which one keeps it.
+        return attrs
     if broken:
-        message = rules.refusal_message(ref(instance), broken, len(assignees), ctx, action="keep")
+        active_in = "both" if started and in_cycle else ("progress" if started else "cycle")
+        message = rules.refusal_message(
+            ref(instance), broken, len(assignees), ctx, action="keep", active_in=active_in
+        )
         _refuse(actor_id, project, instance, message, broken)
     return attrs
 
@@ -307,14 +421,39 @@ def cycle_refusal(cycle, items):
     )
 
 
+NOT_IN_PROJECT = (
+    "Some of these work items aren't in this project, so nothing was added. "
+    "A cycle can only hold work items from its own project."
+)
+
+
+def not_in_project(project_id, issue_ids):
+    """The requested ids that are not live work items of this project (malformed ids included).
+
+    Fork addition: upstream Plane's cycle-add endpoints link whatever ids they are sent. An id
+    from another project, or another workspace, would then be dated and described by the PMO
+    guide to someone who can't see the item. Both cycle-add views refuse such a request before
+    anything is written.
+    """
+    wanted = set()
+    unknown = []
+    for raw in issue_ids if isinstance(issue_ids, (list, tuple)) else [issue_ids]:
+        try:
+            wanted.add(uuid.UUID(str(raw)))
+        except (TypeError, ValueError, AttributeError):
+            unknown.append(raw)
+    found = set(Issue.issue_objects.filter(project_id=project_id, id__in=wanted).values_list("id", flat=True))
+    return unknown + [str(i) for i in wanted - found]
+
+
 def guard_cycle_add(cycle, issue_ids):
     """For an enforcing workspace: the refusal message for adding these items to `cycle`, or None.
 
-    Only items newly entering a running or upcoming cycle are checked: ones already in it, done
-    ones, and draft or ended cycles are left alone. An item that only lacks a due date is let
-    through — the guide gives it the cycle's last day. Everything else has to be there already:
-    adding to a cycle is planning, and the planner is often not the person who will do the work,
-    so they are not made its owner.
+    Only the cycle's own project's items newly entering a running or upcoming cycle are checked:
+    ones already in it, done ones, and draft or ended cycles are left alone. An item that only
+    lacks a due date is let through when the guide will give it the cycle's last day. Everything
+    else has to be there already: adding to a cycle is planning, and the planner is often not the
+    person who will do the work, so they are not made its owner.
     """
     if not is_live_cycle(cycle):
         return None
@@ -326,15 +465,15 @@ def guard_cycle_add(cycle, issue_ids):
     cycle_end = guide.cycle_last_day(cycle)
     already = set(CycleIssue.objects.filter(cycle_id=cycle.id).values_list("issue_id", flat=True))
     refused = []
-    items = Issue.issue_objects.filter(id__in=issue_ids, state__group__in=rules.OPEN_GROUPS).select_related(
-        "project"
-    )
+    items = Issue.issue_objects.filter(
+        id__in=issue_ids, project_id=cycle.project_id, state__group__in=rules.OPEN_GROUPS
+    ).select_related("project")
     for issue in items:
         if issue.id in already:
             continue
         verdict = evaluate(issue, ctx, action=rules.CYCLE)
         violations = list(verdict["violations"])
-        if rules.NO_DUE_DATE in violations and cycle_end and autofix_enabled():
+        if rules.NO_DUE_DATE in violations and can_autodate(cycle_end, issue.start_date):
             violations.remove(rules.NO_DUE_DATE)
         if violations:
             refused.append((ref(issue), violations, len(verdict["assignee_ids"])))
@@ -346,11 +485,19 @@ def guard_cycle_add(cycle, issue_ids):
     return message
 
 
-def guard_new_item_in_cycle(cycle, project, assignee_count, target_date, label):
+def guard_new_item_in_cycle(
+    cycle, project, assignee_count, target_date, label, state_group=None, start_date=None
+):
     """Draft conversion and pmo_create: the refusal for a not-yet-created item that would go
     straight into `cycle`, or None. Checked before anything is written, so a refusal never
-    leaves the item created outside the cycle."""
+    leaves the item created outside the cycle.
+
+    state_group: the group of the state the item will be created in, when known. A done or
+    cancelled item joining a cycle is history, not active work, as in guard_cycle_add.
+    """
     if not is_live_cycle(cycle):
+        return None
+    if state_group is not None and state_group not in rules.OPEN_GROUPS:
         return None
     ctx = place_context(project.workspace_id, project.id)
     if ctx["mode"] != "enforce":
@@ -358,17 +505,18 @@ def guard_new_item_in_cycle(cycle, project, assignee_count, target_date, label):
     from . import guide
 
     violations = rules.gate_violations(assignee_count, bool(target_date), ctx, rules.CYCLE)
-    if rules.NO_DUE_DATE in violations and guide.cycle_last_day(cycle) and autofix_enabled():
+    if rules.NO_DUE_DATE in violations and can_autodate(guide.cycle_last_day(cycle), start_date):
         violations.remove(rules.NO_DUE_DATE)
     return cycle_refusal(cycle, [(label, violations, assignee_count)]) if violations else None
 
 
-def check_planned(issue, new_state, assignee_ids, target_date, cycle=None):
+def check_planned(issue, new_state, assignee_ids, target_date, cycle=None, start_date=_UNSET):
     """The PMO's own commands (pmo_update): the refusal for this combined change, or None.
 
     pmo_update applies state, dates, assignees and cycle one after another, so the gate is asked
     once about the final result before anything is written. Commands act for a manager through
-    the admin connector, so nobody is made the owner automatically.
+    the admin connector, so nobody is made the owner automatically. `cycle` is the cycle the
+    command moves the item into (out of any other); start_date its start date after the change.
     """
     ctx = item_context(issue)
     if ctx["mode"] != "enforce":
@@ -379,25 +527,33 @@ def check_planned(issue, new_state, assignee_ids, target_date, cycle=None):
     count = len(assignee_ids)
     if new_group not in rules.OPEN_GROUPS:
         return None
-    entering_cycle = (
-        cycle is not None
-        and is_live_cycle(cycle)
-        and not CycleIssue.objects.filter(cycle_id=cycle.id, issue_id=issue.id).exists()
-    )
+    start = issue.start_date if start_date is _UNSET else start_date
+    if cycle is not None:
+        in_cycle_after = is_live_cycle(cycle)
+        entering_cycle = (
+            in_cycle_after and not CycleIssue.objects.filter(cycle_id=cycle.id, issue_id=issue.id).exists()
+        )
+    else:
+        in_cycle_after = live_cycle(issue.id) is not None
+        entering_cycle = False
     if rules.enters_active_work(previous, new_group) or entering_cycle:
-        action = rules.CYCLE if (entering_cycle or live_cycle(issue.id)) else rules.START
-        violations = rules.gate_violations(count, bool(target_date), ctx, action)
-        if entering_cycle and rules.NO_DUE_DATE in violations and autofix_enabled():
+        action = rules.CYCLE if in_cycle_after else rules.START
+        violations = rules.gate_violations(count, bool(target_date), ctx, action, created_at=issue.created_at)
+        if entering_cycle and rules.NO_DUE_DATE in violations:
             from . import guide
 
-            if guide.cycle_last_day(cycle):
+            if can_autodate(guide.cycle_last_day(cycle), start):
                 violations.remove(rules.NO_DUE_DATE)
         return rules.refusal_message(label, violations, count, ctx, action=action) if violations else None
-    if previous == rules.STARTED or live_cycle(issue.id):
+    # Already active work: only an item that is still active once the change is applied has to
+    # keep its owner and due date (taking it out of progress and unassigning it at once is fine).
+    started = new_group == rules.STARTED
+    if started or in_cycle_after:
         before = rules.ownership_violations(
             len(live_assignee_ids(issue.id, issue.project_id)), bool(issue.target_date)
         )
         broken = rules.newly_broken(before, rules.ownership_violations(count, bool(target_date)))
         if broken:
-            return rules.refusal_message(label, broken, count, ctx, action="keep")
+            active_in = "both" if started and in_cycle_after else ("progress" if started else "cycle")
+            return rules.refusal_message(label, broken, count, ctx, action="keep", active_in=active_in)
     return None

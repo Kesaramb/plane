@@ -134,6 +134,13 @@ def add_to_cycle(cycle, issue):
     return CycleIssue.objects.create(cycle=cycle, issue=issue, project=cycle.project, workspace=cycle.workspace)
 
 
-def age(nudge, seconds=120):
-    """Make a nudge look last checked `seconds` ago, so the next poll re-checks it."""
+def age(nudge, seconds=None):
+    """Make a nudge look last checked `seconds` ago, so the next poll re-checks it.
+
+    The default is just past the guide's re-check interval, whatever that is set to.
+    """
+    if seconds is None:
+        from plane.pmo import guide
+
+        seconds = guide.RECHECK_AFTER.total_seconds() + 60
     type(nudge).objects.filter(pk=nudge.pk).update(updated_at=timezone.now() - datetime.timedelta(seconds=seconds))

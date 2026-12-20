@@ -503,7 +503,7 @@ class TestScope:
         scope = hierarchy.scope_for(member)
         data = hierarchy.build_hierarchy(viewer=member, workspace_ids=scope["workspace_ids"])
 
-        assert scope == {"workspace_ids": {acme.id}, "admin": False}
+        assert scope["workspace_ids"] == {acme.id} and scope["admin"] is False
         text = json.dumps(data)
         assert "Orchid" not in text and "riley" not in text and "Secret item" not in text
         assert data["scope"] == {"admin": False, "workspaces": 1}
@@ -515,7 +515,12 @@ class TestScope:
         orchid = w.space(lead_person, "orchid", "Orchid")
         w.space(lead_person, "orchid-2", "Orchid 2", merged_into=orchid)
 
-        assert hierarchy.scope_for(boss) == {"workspace_ids": None, "admin": True}
+        assert hierarchy.scope_for(boss) == {
+            "workspace_ids": None,
+            "project_ids": None,
+            "admin": True,
+            "token_workspace_id": None,
+        }
         narrowed = hierarchy.scope_for(boss, slug="orchid")["workspace_ids"]
         assert narrowed == {orchid.id, Workspace.objects.get(slug="orchid-2").id}
         data = hierarchy.build_hierarchy(viewer=boss, workspace_ids=narrowed)
@@ -545,3 +550,253 @@ class TestScope:
         w.join(acme, member).__class__.objects.filter(member=member).update(is_active=False)
         assert hierarchy.scope_for(member)["workspace_ids"] == set()
         assert PortfolioProfile.objects.filter(workspace=acme).exists()
+
+
+# ---------------------------------------------------------------------------------------
+# privacy: what a member who isn't a PMO admin may read (review findings S1, S5, S6, S8)
+# ---------------------------------------------------------------------------------------
+def _private(target):
+    Project.objects.filter(pk=target.pk).update(network=0)
+
+
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestWhoReadsWhat:
+    def test_a_workspace_guest_sees_nothing(self, acme, lead_person):
+        guest = w.person("gina", "Gina")
+        w.join(acme, guest, role=5)
+        secret = w.project(acme, "Secret Merger", "SEC", lead=lead_person)
+        _private(secret)
+        w.item(secret, "Fire the whole design team", group="started")
+
+        scope = hierarchy.scope_for(guest)
+        data = hierarchy.build_hierarchy(viewer=guest, scope=scope)
+
+        assert scope["workspace_ids"] == set() and scope["project_ids"] == set()
+        text = json.dumps(data)
+        assert "Secret Merger" not in text and "Fire the whole design team" not in text
+        assert data["portfolios"] == [] and data["projects"] == []
+
+    def test_a_member_reads_only_the_projects_they_belong_to(self, acme, lead_person, today):
+        casey = w.person("casey", "Casey")
+        w.join(acme, casey)
+        mine = w.project(acme, "Booking", "BOOK", lead=lead_person, members=[casey])
+        payroll = w.project(acme, "Payroll", "PAY", lead=lead_person)
+        _private(payroll)
+        w.item(mine, "Visible work", group="started", owners=[casey], due=today)
+        w.item(payroll, "Salary review for Casey", group="started", owners=[lead_person], due=today - DAY)
+        program = w.program(acme, "BL", [mine, payroll], lead_project=mine, owner=lead_person)
+        from plane.db.models import Decision
+
+        Decision.objects.create(workspace=acme, project=payroll, kind="reviewed", note="Payroll reviewed")
+        Decision.objects.create(workspace=acme, project=mine, kind="reviewed", note="Booking reviewed")
+
+        scope = hierarchy.scope_for(casey)
+        data = hierarchy.build_hierarchy(viewer=casey, scope=scope)
+
+        assert scope["project_ids"] == {mine.id}
+        text = json.dumps(data)
+        assert "Payroll" not in text and "Salary review" not in text and str(payroll.id) not in text
+        assert [p["id"] for p in data["projects"]] == [str(mine.id)]
+        portfolio = _by_id(data["portfolios"], acme)
+        assert portfolio["counts"]["open"] == 1 and portfolio["counts"]["overdue"] == 0
+        assert data["baseline"]["open"] == 1
+        entry = _by_id(data["programs"], program)
+        assert [p["id"] for p in entry["projects"]] == [str(mine.id)]
+        assert [d["note"] for d in portfolio["decisions"]] == ["Booking reviewed"]
+        listed = [d["note"] for d in __import__("plane.pmo.decisions").pmo.decisions.recent(scope)]
+        assert listed == ["Booking reviewed"]
+        # the admin, and the system, still read everything
+        assert len(hierarchy.build_hierarchy()["projects"]) == 2
+
+    def test_a_workspace_admin_who_is_a_project_guest_reads_it_as_plane_lets_them(self, acme, lead_person):
+        boss = w.person("bo")
+        w.join(acme, boss, role=20)
+        quiet_project = w.project(acme, "Quiet", "QT", lead=lead_person)
+        ProjectMember.objects.create(project=quiet_project, member=boss, role=5, is_active=True)
+        assert hierarchy.scope_for(boss)["project_ids"] == {quiet_project.id}
+        casey = w.person("casey")
+        w.join(acme, casey)
+        ProjectMember.objects.create(project=quiet_project, member=casey, role=5, is_active=True)
+        assert hierarchy.scope_for(casey)["project_ids"] == set()
+
+    def test_a_projects_decisions_are_not_recorded_by_someone_who_cant_read_it(self, acme, lead_person):
+        from plane.pmo import decisions
+
+        casey = w.person("casey")
+        w.join(acme, casey)
+        payroll = w.project(acme, "Payroll", "PAY", lead=lead_person)
+        with pytest.raises(decisions.DecisionError) as error:
+            decisions.record(casey, {"project": str(payroll.id), "kind": "reviewed"}, hierarchy.scope_for(casey))
+        assert error.value.status == 404
+
+    def test_an_anchor_in_a_project_the_viewer_cant_read_shows_only_whether_it_is_done(self, acme, lead_person):
+        casey = w.person("casey")
+        riley = w.person("riley")
+        w.join(acme, casey)
+        hidden_space = w.space(riley, "acme-co", "Acme Co Hidden", owner=riley, merged_into=acme)
+        web = w.project(acme, "Web", "WEB", lead=lead_person, members=[casey])
+        hidden = w.project(hidden_space, "Hidden Ops", "HID", lead=riley)
+        anchor = w.item(hidden, "Hidden anchor: buyout closes", owners=[riley])
+        program = w.program(acme, "AC", [web, hidden], lead_project=hidden, anchor=anchor, owner=lead_person)
+
+        data = hierarchy.build_hierarchy(viewer=casey, scope=hierarchy.scope_for(casey))
+
+        entry = _by_id(data["programs"], program)
+        assert entry["progress"]["anchor"] == {"done": False}
+        text = json.dumps(data)
+        assert "Hidden anchor" not in text and "acme-co" not in text and "riley" not in text
+        # whoever may read the anchor's project still sees it in full
+        full = _by_id(hierarchy.build_hierarchy()["programs"], program)
+        assert full["progress"]["anchor"]["name"] == "Hidden anchor: buyout closes"
+
+    @override_settings(PMO_TEAMS_WORKSPACE="pmo")
+    def test_a_token_for_one_workspace_is_never_the_pmo_admin(self, acme, lead_person):
+        boss = w.make_admin(w.person("morgan"))
+        home = w.space(boss, "pmo", "PMO", kind=None)
+        dana = w.person("dana_staff", "Dana")
+        team = Team.objects.create(name="Engineering", workspace=home, lead=dana)
+        TeamMember.objects.create(team=team, member=dana, workspace=home)
+
+        scope = hierarchy.scope_for(boss, token_workspace_id=acme.id)
+        data = hierarchy.build_hierarchy(viewer=boss, scope=scope)
+
+        assert scope["admin"] is False and scope["workspace_ids"] == {acme.id}
+        assert data["scope"] == {"admin": False, "workspaces": 1}
+        assert data["teams"] == [] and data["team_coverage"]["visible"] is False
+        assert "dana_staff" not in json.dumps(data)
+        # what the person may decide doesn't depend on how they signed in (decisions.py agrees)
+        assert _by_id(data["portfolios"], acme)["can_decide"] is True
+        # signed in, the same admin sees the PMO's own view
+        signed_in = hierarchy.build_hierarchy(viewer=boss, scope=hierarchy.scope_for(boss))
+        assert signed_in["scope"]["admin"] is True and [t["name"] for t in signed_in["teams"]] == ["Engineering"]
+
+    @override_settings(PMO_TEAMS_WORKSPACE="pmo")
+    def test_a_guest_of_the_teams_workspace_does_not_see_the_teams(self, acme, lead_person):
+        home = w.space(lead_person, "pmo", "PMO", kind=None)
+        Team.objects.create(name="Engineering", workspace=home, lead=lead_person)
+        guest = w.person("gina")
+        w.join(home, guest, role=5)
+        w.join(acme, guest)
+        data = hierarchy.build_hierarchy(viewer=guest, scope=hierarchy.scope_for(guest))
+        assert data["teams"] == [] and data["team_coverage"]["visible"] is False
+
+    def test_changes_naming_other_workspaces_are_for_pmo_admins_only(self, acme, lead_person):
+        from plane.db.models import Decision
+        from plane.pmo import decisions
+
+        boss = w.make_admin(w.person("morgan"))
+        casey = w.person("casey")
+        w.join(acme, casey)
+        other = w.space(boss, "acme-holdings", "Acme Holdings", owner=boss)
+        Decision.objects.create(
+            workspace=acme,
+            kind="reviewed",
+            note="A PMO admin checked: this is a different client.",
+            changes={"distinct_from": [[], [str(other.id)]], "last_reviewed_at": [None, "2026-12-01"]},
+            decided_by=boss,
+        )
+        Decision.objects.create(workspace=acme, kind="merge", changes={"merged_into": [None, "acme-holdings"]})
+
+        member_view = json.dumps(
+            [hierarchy.build_hierarchy(viewer=casey, scope=hierarchy.scope_for(casey))]
+            + decisions.recent(hierarchy.scope_for(casey))
+        )
+        assert str(other.id) not in member_view and "acme-holdings" not in member_view
+        assert "Acme Holdings" not in member_view
+        assert "last_reviewed_at" in member_view  # only what names other workspaces is left out
+
+        admin_view = decisions.recent(hierarchy.scope_for(boss))
+        assert {k for d in admin_view for k in d["changes"]} == {"distinct_from", "last_reviewed_at", "merged_into"}
+
+
+# ---------------------------------------------------------------------------------------
+# the rollup judges placement exactly as the gate does (shared decisions D3, D4, D5)
+# ---------------------------------------------------------------------------------------
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestConformanceAgreesWithTheGate:
+    def _conformance(self, workspace):
+        entry = next(p for p in hierarchy.build_hierarchy()["portfolios"] if p["id"] == str(workspace.id))
+        return entry["counts"]["active_work"], entry["counts"]["active_passing_gate"]
+
+    def test_work_already_in_a_duplicate_when_it_was_folded_still_counts(self, lead_person, today):
+        from plane.db.models import Decision
+        from plane.pmo import gate
+
+        canon = w.space(lead_person, "acme", "Acme", owner=lead_person)
+        dup = w.space(lead_person, "acme-co", "Acme Co")
+        board = w.project(dup, "Old board", "OLD", lead=lead_person)
+        before = w.item(board, "Started before the fold", group="started", owners=[lead_person], due=today)
+        PortfolioProfile.objects.filter(workspace=dup).update(merged_into=canon)
+        Decision.objects.create(workspace=dup, kind="merge", changes={"merged_into": [None, "acme"]})
+
+        assert self._conformance(canon) == (1, 1)
+        assert gate.evaluate(before)["violations"] == []
+
+        after = w.item(board, "Started after the fold", group="started", owners=[lead_person], due=today)
+        assert self._conformance(canon) == (2, 1)
+        assert gate.evaluate(after)["violations"] == [rules.MERGED_DUPLICATE]
+
+    def test_approved_ops_in_an_intake_workspace_counts(self, lead_person, today):
+        intake = w.space(lead_person, "ad-hoc", "Ad-Hoc Work", kind="intake")
+        desk = w.project(intake, "Approved ops", "OPS", lead=lead_person, kind="ops")
+        inbox = w.project(intake, "Requests", "REQ", lead=lead_person, kind=None)
+        w.item(desk, "Monthly report", group="started", owners=[lead_person], due=today)
+        w.item(inbox, "Unsorted ask", group="started", owners=[lead_person], due=today)
+
+        data = hierarchy.build_hierarchy()
+
+        assert _by_id(data["projects"], desk)["counts"]["active_passing_gate"] == 1
+        assert _by_id(data["projects"], inbox)["counts"]["active_passing_gate"] == 0
+
+    def test_a_done_programs_projects_carry_on(self, acme, lead_person, today):
+        booking = w.project(acme, "Booking", "BOOK", lead=lead_person)
+        w.program(acme, "BL", [booking], lead_project=booking, status="done")
+        w.item(booking, "Post-launch fix", group="started", owners=[lead_person], due=today)
+        assert self._conformance(acme) == (1, 1)
+
+
+# ---------------------------------------------------------------------------------------
+# whose calendar "overdue" is on (shared decision D10)
+# ---------------------------------------------------------------------------------------
+@pytest.mark.unit
+@pytest.mark.django_db
+class TestProjectCalendars:
+    """A due date is a calendar date, so overdue is measured against the project's own today, not
+    the server's. Two zones 25 hours apart: at any hour of the day at least one of them is on a
+    different date from UTC, so the server's date would get one of these wrong."""
+
+    def test_overdue_and_days_left_follow_each_projects_today(self, acme, lead_person):
+        east_today = rules.local_today("Pacific/Kiritimati")
+        west_today = rules.local_today("Pacific/Pago_Pago")
+        east = w.project(acme, "East", "EST", lead=lead_person, tz="Pacific/Kiritimati", target_date=east_today)
+        west = w.project(acme, "West", "WST", lead=lead_person, tz="Pacific/Pago_Pago", target_date=west_today)
+        w.item(east, "Due yesterday in the east", owners=[lead_person], due=east_today - DAY)
+        w.item(west, "Due today in the west", owners=[lead_person], due=west_today)
+
+        data = hierarchy.build_hierarchy()
+
+        east_entry, west_entry = _by_id(data["projects"], east), _by_id(data["projects"], west)
+        assert east_entry["counts"]["overdue"] == 1 and len(east_entry["items"]["overdue"]) == 1
+        assert west_entry["counts"]["overdue"] == 0 and west_entry["items"]["overdue"] == []
+        assert east_entry["days_left"] == 0 and west_entry["days_left"] == 0
+        assert data["baseline"]["overdue"] == 1
+
+    def test_a_utc_project_is_on_the_pmo_calendar(self, acme, lead_person, settings):
+        settings.PMO_TIME_ZONE = "Pacific/Kiritimati"
+        today = rules.local_today("Pacific/Kiritimati")
+        booking = w.project(acme, "Booking", "BOOK", lead=lead_person)  # Plane's default: "UTC"
+        w.item(booking, "Due yesterday on the PMO's calendar", owners=[lead_person], due=today - DAY)
+
+        data = hierarchy.build_hierarchy()
+
+        assert _by_id(data["projects"], booking)["counts"]["overdue"] == 1
+        assert data["today"] == today.isoformat()
+
+    def test_a_given_today_pins_every_project(self, acme, lead_person):
+        day = datetime.date(2027, 1, 15)
+        east = w.project(acme, "East", "EST", lead=lead_person, tz="Pacific/Kiritimati")
+        w.item(east, "Due on the day", owners=[lead_person], due=day)
+        assert _by_id(hierarchy.build_hierarchy(today=day)["projects"], east)["counts"]["overdue"] == 0
+        assert _by_id(hierarchy.build_hierarchy(today=day + DAY)["projects"], east)["counts"]["overdue"] == 1

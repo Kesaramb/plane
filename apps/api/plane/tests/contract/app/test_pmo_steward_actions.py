@@ -3,20 +3,24 @@
 #
 #   GET  /api/pmo/nudges/            lists what the daily steward raised for you
 #   POST /api/pmo/nudges/<id>/act/   its buttons: mark_reviewed, set_portfolio_owner, the silent
-#                                    card's "Still on it" (snooze)
+#                                    card's "Still on it" (still_on_it: an answer, not a snooze),
+#                                    and a late project's "New end" (retarget_project)
 #
 # The steward only raises nudges; everything a person does with them goes through the same
 # endpoints as the guide's own cards, so these check that the new buttons work end to end.
+import datetime
+
 import pytest
 from django.utils import timezone
 
-from plane.db.models import Decision, Nudge, PortfolioProfile
+from plane.db.models import Decision, Nudge, PortfolioProfile, ProjectProfile
 from plane.pmo import steward
 from plane.tests.unit.pmo import hierarchy_world as w
 
 pytestmark = [pytest.mark.contract, pytest.mark.django_db]
 
 LIST = "/api/pmo/nudges/"
+DAY = datetime.timedelta(days=1)
 
 
 def act_url(nudge):
@@ -67,13 +71,53 @@ class TestStewardButtons:
         assert taken.status_code == 200 and taken.json()["message"] == "You own Acme."
         assert PortfolioProfile.objects.get(workspace=acme).owner_id == create_user.id
 
-    def test_still_on_it_snoozes_the_silent_card(self, session_client, create_user, acme):
+    def test_still_on_it_answers_the_silent_card(self, session_client, create_user, acme):
         PortfolioProfile.objects.filter(workspace=acme).update(last_reviewed_at=timezone.now())
         proj = w.project(acme, "Acme Launch", "ACM", lead=create_user)
         issue = w.item(proj, "Edit the video", "started", owners=[create_user], due=timezone.localdate(), silent_days=6)
         steward.run()
         nudge = Nudge.objects.get(user=create_user, key=f"silent:{issue.id}")
-        response = session_client.post(act_url(nudge), {"action": "snooze"}, format="json")
-        assert response.status_code == 200 and "ask again in a few days" in response.json()["message"]
+        listed = session_client.get(LIST).json()["nudges"]
+        assert {"id": "still_on_it", "label": "Still on it"} in listed[0]["actions"]
+        response = session_client.post(act_url(nudge), {"action": "still_on_it"}, format="json")
+        assert response.status_code == 200 and response.json()["message"].startswith("Noted.")
+        nudge.refresh_from_db()
+        assert nudge.resolved_at is not None and nudge.dismissed_at is None
+        # answered, not snoozed: the next run neither asks again nor counts it as snoozed
+        summary = steward.run()
+        assert summary["raised"] == 0 and summary["snoozed"] == 0
+        assert not Nudge.objects.filter(key=f"silent:{issue.id}", resolved_at__isnull=True).exists()
+
+    def test_not_now_still_snoozes_the_silent_card(self, session_client, create_user, acme):
+        PortfolioProfile.objects.filter(workspace=acme).update(last_reviewed_at=timezone.now())
+        proj = w.project(acme, "Acme Launch", "ACM", lead=create_user)
+        issue = w.item(proj, "Edit the video", "started", owners=[create_user], due=timezone.localdate(), silent_days=6)
+        steward.run()
+        nudge = Nudge.objects.get(user=create_user, key=f"silent:{issue.id}")
+        response = session_client.post(f"/api/pmo/nudges/{nudge.id}/dismiss/", {}, format="json")
+        assert response.status_code == 200
         assert steward.run()["snoozed"] == 1
         assert not Nudge.objects.filter(key=f"silent:{issue.id}", dismissed_at__isnull=True).exists()
+
+    def test_a_late_project_gets_a_new_end_date_in_one_click(self, session_client, create_user, acme):
+        PortfolioProfile.objects.filter(workspace=acme).update(last_reviewed_at=timezone.now())
+        today = timezone.localdate()
+        proj = w.project(
+            acme, "Acme Web", "WEB", lead=create_user, start_date=today - 40 * DAY, target_date=today - 3 * DAY
+        )
+        w.item(proj, "Contact page")
+        steward.run()
+        nudge = Nudge.objects.get(user=create_user, key=f"project_late:{proj.id}")
+        choice = next(a for a in nudge.actions if a["id"] == "retarget_project")
+
+        response = session_client.post(
+            act_url(nudge), {"action": "retarget_project", "value": choice["value"]}, format="json"
+        )
+
+        assert response.status_code == 200
+        assert response.json()["message"] == f"Acme Web now ends {choice['value']}."
+        assert ProjectProfile.objects.get(project=proj).target_date.isoformat() == choice["value"]
+        decision = Decision.objects.get(project=proj)
+        assert decision.kind == "retarget" and decision.decided_by_id == create_user.id
+        nudge.refresh_from_db()
+        assert nudge.resolved_at is not None

@@ -172,7 +172,9 @@ class Command(BaseCommand):
             final_ids = [u.id for u in people if is_member(u.id, project.id)]
         else:
             final_ids = live + [u.id for u in (add_people or []) if u.id not in live and is_member(u.id, project.id)]
-        refusal = check_planned(original, issue.state, final_ids, issue.target_date, target_cycle)
+        refusal = check_planned(
+            original, issue.state, final_ids, issue.target_date, target_cycle, start_date=issue.start_date
+        )
         if refusal:
             raise CommandError(refusal)
 

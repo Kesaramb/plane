@@ -482,11 +482,15 @@ MONGO_DB_DATABASE = os.environ.get("MONGO_DB_DATABASE", False)
 # Fork addition: the PMO's first principles (plane/pmo). See deploy/pmo-hierarchy/README.md.
 # "No Orphan Work" gate default for workspaces that don't set their own: off | guide | enforce.
 # guide refuses nothing; it fills safe gaps and asks for the rest at the moment work moves.
-PMO_WORK_GATE = os.environ.get("PMO_WORK_GATE", "guide")
+# "off" by default, so deploying changes nothing for anyone: the guide, its auto-fills and the
+# nightly steward act only in workspaces whose own work_gate is guide or enforce (the hierarchy
+# plan sets it for the pilot portfolios). Widen this to "guide" once the pilot has worked.
+PMO_WORK_GATE = os.environ.get("PMO_WORK_GATE", "off")
 # Fill safe gaps automatically: the starter of an unowned item owns it; an undated item put in
 # a cycle is due on the cycle's last day.
 PMO_GUIDE_AUTOFIX = os.environ.get("PMO_GUIDE_AUTOFIX", "1") == "1"
-# Master switch for nudges (enforce refusals still apply when this is off).
+# Master switch for nudges, auto-fills and the steward. Enforce refusals still apply when this is
+# off, and with nothing left to fill the two safe gaps, enforce then refuses those too.
 PMO_GUIDE_ENABLED = os.environ.get("PMO_GUIDE_ENABLED", "1") == "1"
 # Seconds after a write before the guide reads it (Plane writes assignees after the item).
 PMO_GUIDE_DELAY_SECONDS = int(os.environ.get("PMO_GUIDE_DELAY_SECONDS", "3"))

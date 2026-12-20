@@ -42,7 +42,7 @@ from .. import BaseViewSet
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.utils.issue_filters import issue_filters
 from plane.utils.host import base_host
-from plane.pmo.gate import guard_new_item_in_cycle, is_member as is_project_member
+from plane.pmo.gate import default_state, guard_new_item_in_cycle, is_member as is_project_member
 
 
 class WorkspaceDraftIssueViewSet(BaseViewSet):
@@ -235,13 +235,18 @@ class WorkspaceDraftIssueViewSet(BaseViewSet):
                     assignees = list(data.get("assignee_ids") or [])
                     if not assignees:
                         fallback = draft_issue.project.default_assignee_id
-                        assignees = [fallback] if fallback and is_project_member(fallback, draft_issue.project_id) else []
+                        member = fallback and is_project_member(fallback, draft_issue.project_id)
+                        assignees = [fallback] if member else []
+                    # a done or cancelled item joining a cycle is history, not active work
+                    state = data.get("state") or default_state(draft_issue.project_id)
                     refusal = guard_new_item_in_cycle(
                         cycle,
                         draft_issue.project,
                         len(assignees),
                         data.get("target_date"),
                         f'"{data.get("name") or draft_issue.name}"',
+                        state_group=state.group if state is not None else None,
+                        start_date=data.get("start_date"),
                     )
                     if refusal:
                         return Response({"error": refusal}, status=status.HTTP_400_BAD_REQUEST)

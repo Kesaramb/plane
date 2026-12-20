@@ -138,3 +138,12 @@ def workspace(create_user):
     WorkspaceMember.objects.create(workspace=created_workspace, member=create_user, role=20)
 
     return created_workspace
+
+
+@pytest.fixture(autouse=True)
+def pmo_guide_mode(settings):
+    """Fork addition: the PMO gate's instance default is "off" (PMO_WORK_GATE in
+    plane/settings/common.py), so deploying it changes nothing until a workspace opts in. The
+    suites test the PMO as an opted-in workspace sees it: "guide" unless a test sets otherwise.
+    Tests of the real default set PMO_WORK_GATE back to "off" themselves."""
+    settings.PMO_WORK_GATE = "guide"

@@ -15,13 +15,15 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from plane.db.models import Issue, PortfolioProfile, Program, ProgramProject, ProjectMember
+from plane.app.views.backlog import QuestDueThrottle
+from plane.db.models import Decision, Issue, PortfolioProfile, Program, ProgramProject, ProjectMember, ProjectProfile
 from plane.pmo import guide
 from plane.tests import pmo_guide_world as world
 
 pytestmark = [pytest.mark.contract, pytest.mark.django_db]
 
 BOARD = "/api/my-backlog/"
+DAY = datetime.timedelta(days=1)
 
 
 def due_url(issue):
@@ -130,6 +132,48 @@ class TestNeeds:
         ]
         assert quest(board, in_program)["pmo_needs"] == [{"code": "not_active", "text": "its program is paused"}]
 
+    def test_work_already_in_a_duplicate_when_it_was_folded_is_left_alone(self, session_client, lead):
+        # The fold only redirects new work: what was under way there is finished there (rules.py).
+        nova = world.workspace(lead, slug="nova", name="Nova")
+        dup = world.workspace(lead, slug="nova-2", name="Nova 2")
+        board_project = world.project(dup, lead, "NV2")
+        before = world.item(board_project, owners=[lead], due=timezone.localdate(), name="Started before")
+        PortfolioProfile.objects.filter(workspace=dup).update(merged_into=nova)
+        Decision.objects.create(workspace=dup, kind="merge", changes={"merged_into": [None, "nova"]})
+        after = world.item(board_project, owners=[lead], due=timezone.localdate(), name="Started after")
+
+        board = session_client.get(BOARD).data
+
+        assert quest(board, before)["pmo_needs"] == []
+        assert [n["code"] for n in quest(board, after)["pmo_needs"]] == ["merged_duplicate"]
+
+    def test_approved_ops_and_a_finished_program_ask_nothing(self, session_client, lead):
+        intake = world.workspace(lead, slug="ad-hoc", name="Ad-Hoc Work", kind="intake")
+        desk, inbox = world.project(intake, lead, "OPS"), world.project(intake, lead, "REQ")
+        ProjectProfile.objects.create(project=desk, kind="ops")
+        nova = world.workspace(lead, slug="nova", name="Nova")
+        shipped = world.project(nova, lead, "NOV")
+        program = Program.objects.create(workspace=nova, code="NV", name="Launch", status="done")
+        ProgramProject.objects.create(program=program, project=shipped)
+        today = timezone.localdate()
+        on_desk = world.item(desk, owners=[lead], due=today, name="Monthly report")
+        unsorted = world.item(inbox, owners=[lead], due=today, name="Unsorted ask")
+        follow_up = world.item(shipped, owners=[lead], due=today, name="Post-launch fix")
+
+        board = session_client.get(BOARD).data
+
+        assert quest(board, on_desk)["pmo_needs"] == []
+        assert [n["code"] for n in quest(board, unsorted)["pmo_needs"]] == ["not_in_portfolio"]
+        assert quest(board, follow_up)["pmo_needs"] == []
+
+    def test_a_cycle_end_before_the_item_starts_is_not_offered(self, session_client, project, lead):
+        cycle = world.live_cycle(project, lead, days_left=3)
+        later = world.item(project, group="unstarted", owners=[lead], start=timezone.localdate() + 20 * DAY)
+        world.add_to_cycle(cycle, later)
+        shown = quest(session_client.get(BOARD).data, later)
+        assert [n["code"] for n in shown["pmo_needs"]] == ["no_due_date"]
+        assert shown["cycle_end"] is None
+
     def test_nothing_is_asked_where_the_gate_is_off(self, session_client, lead):
         quiet_space = world.project(world.workspace(lead, slug="lab", name="Lab", mode="off"), lead, "LAB")
         issue = world.item(quiet_space, owners=[lead])
@@ -213,6 +257,27 @@ class TestDueDate:
         response = session_client.post(due_url(issue), {"date": "2027-02-26"}, format="json")
         assert response.status_code == 400
         assert response.data == {"error": "That's before the item's start date."}
+
+    def test_only_json_is_accepted(self, session_client, project, lead):
+        # session auth in this fork skips Django's CSRF check, and a cross-site HTML form can only
+        # send form encodings: the button always sends JSON
+        issue = world.item(project, owners=[lead])
+        assert session_client.post(due_url(issue), {"date": "2027-01-29"}).status_code == 415
+        urlencoded = session_client.post(
+            due_url(issue), "date=2027-01-29", content_type="application/x-www-form-urlencoded"
+        )
+        assert urlencoded.status_code == 415 and urlencoded.data == {"error": "Send JSON."}
+        plain = session_client.post(due_url(issue), '{"date": "2027-01-29"}', content_type="text/plain")
+        assert plain.status_code == 415
+        assert Issue.objects.get(pk=issue.pk).target_date is None
+
+    def test_it_is_rate_limited(self, session_client, project, lead, monkeypatch):
+        monkeypatch.setattr(QuestDueThrottle, "rate", "2/minute")
+        issue = world.item(project, owners=[lead])
+        codes = [
+            session_client.post(due_url(issue), {"date": "2027-01-29"}, format="json").status_code for _ in range(3)
+        ]
+        assert codes == [200, 200, 429]
 
     def test_an_item_that_is_gone_is_not_found(self, session_client, project, lead):
         issue = world.item(project, owners=[lead])

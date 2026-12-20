@@ -15,31 +15,46 @@
 # itself the moment the gap is fixed anywhere.
 #
 # WHAT IT ASKS, MOST IMPORTANT FIRST
-#   1 gate                active work that can't count: no single owner, no due date, or in the
-#                         wrong place (rules.gate_violations) → its one owner, else the project lead
+#   1 gate                active work that can't count: no single owner or no due date → its one
+#                         owner, else the project lead. When all that's left is where it sits (a
+#                         paused Portfolio or Program, the intake workspace) → whoever can settle
+#                         that (guide.placement_receiver), never the worker, who can't
 #   2 silent              in progress with no update for 5+ days → each owner: "Still on it?"
-#   3 overdue             open and past its due date → each owner, with new dates to pick
+#                         ("Still on it" is an answer: it counts as the update)
+#   3 overdue             open and past its due date where the project's team works → each owner,
+#                         with new dates to pick
 #   4 classify_project    a project with open work that is neither a Project nor an Ops Desk yet,
-#     project_setup       or a classified one missing its owner, dates or deliverable → its lead
+#     project_setup       or a classified one missing its owner, dates or deliverable, or a finite
+#     project_late        one past its end date with work still open → its lead; a project its lead
+#     folder              called an admin folder, still holding open work → a workspace admin
 #   5 classify_workspace  a workspace with real work that isn't placed in the hierarchy → its owner
-#   6 program             an active program with structural gaps or cycles out of step → its lead
+#   6 program             an active program with structural gaps, cycles out of step, no handoffs
+#                         between its projects, late handoffs or a late anchor item → its lead
 #   7 duplicates          two workspaces that look like one client → the PMO (instance) admins
 #   8 portfolio / review  a portfolio with no owner, or a weekly review gone stale → its owner,
 #                         else the PMO admins (else, on an instance with none, the workspace's owner)
-# Then it posts each action nudge about a work item that sat unanswered for a day to the person's
-# Plane inbox, once.
+#   9 teams               the five core teams (audit §6.1) missing, or without a lead → the PMO
+#                         admins, in one card
+# Program, review and portfolio cards go only to people still active in that workspace; for someone
+# who left, the next person in line is asked. Then it posts each action nudge about a work item that
+# sat unanswered for a day to the person's Plane inbox, once (never a placement gap: that is settled
+# at the review, not by chasing anyone's inbox).
 #
 # NOBODY WAKES UP TO A WALL
-# At most `per_user_cap` new nudges per person per run, the most important first, and at most one
-# new card per item per person; the rest wait for tomorrow. Nobody is given new ones while they
-# already have a full list open (OPEN_CEILING, what the banner shows at most): unanswered cards
-# piling up day after day would be the same wall, only slower. Inbox posts are capped per run too.
-# Nothing here ranks or compares people: each person only ever hears about their own gaps.
+# At most `per_user_cap` new cards per person per day, counting every card the PMO raised them
+# since midnight on its calendar (settings.PMO_TIME_ZONE), the most important first, and at most one
+# card per item per person; the rest wait for tomorrow. Nobody is given new ones while they already
+# have a full list open (OPEN_CEILING, what the banner shows at most): unanswered cards piling up day
+# after day would be the same wall, only slower. Inbox posts are capped per run too. Only one run
+# works at a time (a Postgres advisory lock), so running it by hand while the daily one is going
+# changes nothing. Nothing here ranks or compares people: each person only ever hears about their
+# own gaps.
 #
 # WHERE IT STAYS QUIET
 # A workspace whose gate mode is "off", a template workspace, a killed or archived portfolio, and
 # Plane's onboarding seed items wherever they are still just boilerplate. Merged duplicates and
-# paused portfolios are not skipped: work there still can't count, and the nudge says why.
+# paused portfolios are not skipped: new work there still can't count, and whoever can settle
+# that is told why.
 #
 # WHY IT READS IN BULK
 # The live instance has ~90 workspaces and ~4k items. Everything the passes need is read in a
@@ -48,10 +63,15 @@
 import datetime
 import logging
 import time
+import uuid
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
-from django.db.models import Count, F, Q
+from django.conf import settings
+from django.db import connection
+from django.db.models import Count, F, Max, Q
 from django.utils import timezone
 
 from plane.db.models import (
@@ -60,6 +80,7 @@ from plane.db.models import (
     Decision,
     DecisionKind,
     Issue,
+    IssueRelation,
     Nudge,
     NudgeLevel,
     PortfolioKind,
@@ -77,7 +98,7 @@ from plane.db.models import (
 )
 from plane.license.models import InstanceAdmin
 
-from . import gate, guide, hierarchy, rules
+from . import gate, guide, hierarchy, routing, rules, steward_actions
 
 log = logging.getLogger("plane.api")
 
@@ -86,6 +107,13 @@ PER_USER_CAP = 5
 OPEN_CEILING = guide.LIST_LIMIT
 # An action nudge about a work item that sat this long, still open, goes to the Plane inbox (once).
 ESCALATE_AFTER = datetime.timedelta(hours=24)
+# Fork addition: each daily run starts at the same minute and raises its cards a few seconds in, so
+# yesterday's card is a few seconds short of 24 hours old when today's run looks. Without this slack
+# it waited for the run after: 48 hours, not the day the README promises.
+ESCALATE_SLACK = datetime.timedelta(hours=1)
+# Fork addition: one run at a time (pg_try_advisory_lock on this key, "pmo_stwd"). Raising is safe
+# twice over, but two runs at once would each count the day's cards before the other raised any.
+RUN_LOCK = 0x706D6F5F73747764
 # Kinds never posted to the inbox: a refusal only explains a toast; it is not a gap to chase.
 NOT_ESCALATED = ("refused",)
 WORKSPACE_ADMIN = 20
@@ -98,11 +126,14 @@ PRIORITY = {
     "overdue": 3,
     "classify_project": 4,
     "project_setup": 4,
+    "project_late": 4,
+    "folder": 4,
     "classify_workspace": 5,
     "program": 6,
     "duplicates": 7,
     "portfolio": 8,
     "review": 8,
+    "teams": 9,
 }
 # Most problems spelled out on one program card; the count says how many there are.
 PROGRAM_SHOWN = 4
@@ -115,6 +146,18 @@ _UNSET = object()
 # the nudges only the steward raises (the guide's resolvers call back into these to keep the
 # wording and buttons of a still-open nudge current)
 # ---------------------------------------------------------------------------------------
+def silent_actions(url):
+    """The "Still on it?" card's buttons. Fork addition: "Still on it" is an answer (guide's
+    still_on_it marks the item as touched and notes it in its history), not a snooze: the banner's
+    own "Not now" is the snooze, on this card as on every other."""
+    return [
+        {"id": "complete", "label": "It's done"},
+        {"id": "to_todo", "label": "Back to Todo"},
+        {"id": "still_on_it", "label": "Still on it"},
+        {"id": "open", "label": "Open", "url": url},
+    ]
+
+
 def raise_silent(issue, user_id, respect_snooze=True):
     """Ask "Still on it?" about work in progress with no update for SILENT_DAYS. Any update settles it."""
     url = guide.issue_url(issue)
@@ -124,13 +167,9 @@ def raise_silent(issue, user_id, respect_snooze=True):
         "silent",
         f"Still on {gate.ref(issue)}?",
         f"“{issue.name}” has been in progress with no update for {rules.SILENT_DAYS}+ days. If it's finished, "
-        "mark it done; if it's waiting on something, move it back to Todo so the board tells the truth.",
-        [
-            {"id": "complete", "label": "It's done"},
-            {"id": "to_todo", "label": "Back to Todo"},
-            {"id": "snooze", "label": "Still on it"},
-            {"id": "open", "label": "Open", "url": url},
-        ],
+        "mark it done; if it's waiting on something, move it back to Todo so the board tells the truth; if "
+        "you're still on it, just say so.",
+        silent_actions(url),
         url=url,
         workspace_id=issue.workspace_id,
         project_id=issue.project_id,
@@ -176,8 +215,9 @@ def overdue_actions(issue, today, cycle_end=None):
 
 def raise_overdue(issue, user_id, today=None, cycle=_UNSET, respect_snooze=True):
     """Past its due date and still open. Offers honest new dates (today, tomorrow, Friday, the
-    end of its cycle) and "done"; never picks a date for anyone."""
-    today = today or timezone.localdate()
+    end of its cycle) and "done"; never picks a date for anyone. "Today" is where the project's team
+    works (guide.today_for), not the server's date."""
+    today = today or guide.today_for(issue.project)
     cycle = guide.committed_cycle(issue) if cycle is _UNSET else cycle
     return guide.raise_nudge(
         user_id,
@@ -198,7 +238,7 @@ def refresh_overdue(nudge, issue):
     """Keep an open overdue nudge's dates current. A date offered on an earlier day can be today's
     overdue date (Tuesday's "Due today" is in the past by Friday, even while Friday is still one of
     the choices), so the buttons are rebuilt whenever they differ from what today would offer."""
-    today = timezone.localdate()
+    today = guide.today_for(issue.project)
     cycle = guide.committed_cycle(issue)
     current = [day.isoformat() for _, day in overdue_dates(today, guide.cycle_last_day(cycle), issue.start_date)]
     if offered_dates(nudge) == current and nudge.title == overdue_title(issue):
@@ -230,12 +270,105 @@ def _sync_problems(plan):
     return out
 
 
-def program_gaps(program, facts=None, now=None):
+def _project_today(zone, now, cache):
+    """Today where a project's team works (rules.zone_name: its own timezone, else the PMO's)."""
+    if zone not in cache:
+        cache[zone] = rules.local_today(rules.zone_name(zone, getattr(settings, "PMO_TIME_ZONE", "UTC")), now=now)
+    return cache[zone]
+
+
+def program_timing(programs, now=None):
+    """{program id: {"handoffs", "late_handoffs", "anchor_due"}} for these programs, in a few
+    queries for all of them.
+
+    Fork addition: the Program Sync's own subject (audit §4 Part 3). A handoff is a Plane relation
+    between items of two of the program's projects (hierarchy.HANDOFF_TYPES), read the way the
+    rollup reads it: late when the upstream item is still open past its due date. anchor_due is the
+    anchor item's due date when that has passed with the anchor still open, else None.
+    """
+    programs = list(programs)
+    out = {p.id: {"handoffs": 0, "late_handoffs": 0, "anchor_due": None} for p in programs}
+    if not programs:
+        return out
+    now = now or timezone.now()
+    members = defaultdict(set)
+    for program_id, project_id in ProgramProject.objects.filter(
+        program_id__in=list(out), project__deleted_at__isnull=True, project__archived_at__isnull=True
+    ).values_list("program_id", "project_id"):
+        members[program_id].add(project_id)
+    project_ids = set().union(*members.values()) if members else set()
+    todays = {}
+    if project_ids:
+        live = Issue.issue_objects.filter(project_id__in=project_ids).values("id")
+        sides = ("issue", "related_issue")
+        rows = (
+            IssueRelation.objects.filter(
+                relation_type__in=hierarchy.HANDOFF_TYPES, issue__in=live, related_issue__in=live
+            )
+            .exclude(issue__project_id=F("related_issue__project_id"))
+            .values(
+                "relation_type",
+                *[f"{side}__{field}" for side in sides for field in ("project_id", "project__timezone")],
+                *[f"{side}__{field}" for side in sides for field in ("state__group", "target_date")],
+            )
+        )
+        for row in rows:
+            # "issue blocked_by related_issue": the upstream item (the handoff's sender) is related_issue
+            up, down = ("related_issue", "issue") if row["relation_type"] == "blocked_by" else sides
+            due = row[f"{up}__target_date"]
+            late = bool(
+                row[f"{up}__state__group"] not in hierarchy.CLOSED_GROUPS
+                and due
+                and due < _project_today(row[f"{up}__project__timezone"], now, todays)
+            )
+            for program_id, mine in members.items():
+                if row[f"{up}__project_id"] in mine and row[f"{down}__project_id"] in mine:
+                    out[program_id]["handoffs"] += 1
+                    out[program_id]["late_handoffs"] += int(late)
+    anchors = {p.anchor_issue_id: p.id for p in programs if p.anchor_issue_id}
+    for row in Issue.issue_objects.filter(id__in=list(anchors), state__group__in=rules.OPEN_GROUPS).values(
+        "id", "target_date", "project__timezone"
+    ):
+        if row["target_date"] and row["target_date"] < _project_today(row["project__timezone"], now, todays):
+            out[anchors[row["id"]]]["anchor_due"] = row["target_date"]
+    return out
+
+
+def _timing_problems(facts, timing):
+    """Handoffs and the anchor's date as problems the Program Lead can act on. The wording of the
+    first two is the rollup's own (hierarchy.py), so the card and the dashboard say the same."""
+    out = []
+    if facts.get("project_count", 0) >= 2 and not timing["handoffs"]:
+        out.append(
+            rules._p(
+                "no_handoffs",
+                "No integration milestones: link where one project's output feeds another "
+                "(a blocked-by relation between their items).",
+            )
+        )
+    late = timing["late_handoffs"]
+    if late:
+        out.append(rules._p("handoffs_overdue", f"{late} handoff{'s are' if late != 1 else ' is'} overdue."))
+    if timing["anchor_due"]:
+        out.append(
+            rules._p(
+                "anchor_overdue",
+                f"The anchor item was due {timing['anchor_due']:%a %d %b} and isn't done yet: land it, "
+                "or agree a new date at the Program Sync.",
+            )
+        )
+    return out
+
+
+def program_gaps(program, facts=None, now=None, timing=None):
     """What the Program Sync still has to settle about an active program: (problems, sync plan).
 
     The program's own structure (rules.program_problems on hierarchy.program_facts), what its
-    anchor item says about its status, and whether its projects share one cycle (audit §4 Parts 2
-    and 3). The plan is None when there is nothing to line the cycles up against yet.
+    anchor item says about its status, whether its projects share one cycle (audit §4 Parts 2
+    and 3), and (fork addition) its handoffs and its anchor's date (program_timing), so the
+    Program Lead is asked before the Program Sync, not left to read the rollup. The plan is None
+    when there is nothing to line the cycles up against yet. timing: program_timing's entry for
+    this program, when the caller read it in bulk.
     """
     facts = facts if facts is not None else hierarchy.program_facts(program)
     problems = rules.program_problems(facts)
@@ -245,6 +378,9 @@ def program_gaps(program, facts=None, now=None):
     if facts.get("project_count", 0) >= 2 and facts.get("lead_project_in_program"):
         plan = hierarchy.sync_plan(program, now)
         problems += _sync_problems(plan)
+    if program.status == ProgramStatus.ACTIVE:
+        timing = timing if timing is not None else program_timing([program], now)[program.id]
+        problems += _timing_problems(facts, timing)
     return problems, plan
 
 
@@ -258,7 +394,11 @@ def raise_program(program, user_id, problems=None, plan=None, respect_snooze=Tru
     lead = program.lead_project if program.lead_project_id else None
     url = guide.project_url(lead) if lead else guide.workspace_url(program.workspace)
     actions = []
-    can_sync = program.owner_id == user_id or guide.is_instance_admin(user_id)
+    # Fork addition: the Program Lead's button only while they're still in the program's workspace
+    # (guide._act_sync_cycle checks the same when it's pressed)
+    can_sync = (
+        program.owner_id == user_id and guide.in_workspace(user_id, program.workspace_id)
+    ) or guide.is_instance_admin(user_id)
     if plan and plan["to_create"] and can_sync:
         n = len(plan["to_create"])
         actions.append({"id": "sync_cycle", "label": f"Add {n} matching cycle{'s' if n != 1 else ''}"})
@@ -443,22 +583,65 @@ def run(today=None, per_user_cap=PER_USER_CAP, dry_run=False):
     return Steward(today, per_user_cap, dry_run).run()
 
 
+def _uuid(value):
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def pmo_zone():
+    """The PMO's own calendar (settings.PMO_TIME_ZONE): when its day starts, for the daily cap."""
+    name = rules.zone_name(None, getattr(settings, "PMO_TIME_ZONE", "UTC"))
+    try:
+        return ZoneInfo(name)
+    except Exception:  # an unknown zone name must not cost the run
+        return ZoneInfo("UTC")
+
+
+@contextmanager
+def run_lock():
+    """Yields True when this run may go ahead: no other steward run holds the lock. A session lock,
+    released at the end (or when the connection closes, if the worker dies mid-run)."""
+    if connection.vendor != "postgresql":
+        yield True
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", [RUN_LOCK])
+        got = bool(cursor.fetchone()[0])
+    try:
+        yield got
+    finally:
+        if got:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [RUN_LOCK])
+
+
 class Steward:
     def __init__(self, today=None, per_user_cap=PER_USER_CAP, dry_run=False):
         self.now = timezone.now()
-        self.today = today or timezone.localdate()
+        # Fork addition: "today" is where each project's team works (project_today); a given `today`
+        # pins every project to it (the command's --today preview, tests). The summary shows the
+        # PMO's own date.
+        self.pinned_today = today
+        self.todays = {}
+        self.today = today or rules.local_today(pmo_zone().key, now=self.now)
         self.cap = max(0, int(per_user_cap))
         self.dry_run = dry_run
         self.candidates = []
         self.ctx_cache = {}
+        self.deciders = {}
         # filled by the passes; empty if a pass fails, so the rest of the run still works
         self.open_nudges = []
         self.snoozed = set()
-        self.failing = set()
+        self.snoozed_summaries = []
+        self.failing = {}
         self.programs = []
         self.program_open = set()
         self.review_open = set()
         self.open_count = Counter()
+        self.folders = set()
+        self.members = set()
         self.summary = {
             "ok": True,
             "dry_run": dry_run,
@@ -492,6 +675,16 @@ class Steward:
             self.candidates.append(candidate)
 
     def run(self):
+        if self.dry_run:  # writes nothing, so it may look while a real run works
+            return self._run()
+        with run_lock() as free:
+            if not free:
+                log.warning("pmo steward: another run is still going; this one did nothing")
+                self.summary.update(ok=False, skipped="Another steward run is still going, so this one did nothing.")
+                return self.summary
+            return self._run()
+
+    def _run(self):
         started = time.monotonic()
         try:
             self.load()
@@ -506,6 +699,7 @@ class Steward:
             self.pass_programs,
             self.pass_duplicates,
             self.pass_portfolios,
+            self.pass_teams,
         ):
             self.safely(step)
         self.safely(self.housekeeping)
@@ -553,10 +747,25 @@ class Steward:
         self.projects = {
             row["id"]: row
             for row in Project.objects.filter(archived_at__isnull=True, workspace__deleted_at__isnull=True).values(
-                "id", "name", "identifier", "workspace_id", "project_lead_id"
+                "id", "name", "identifier", "workspace_id", "project_lead_id", "timezone"
             )
         }
         self.project_profiles = {pp.project_id: pp for pp in ProjectProfile.objects.all()}
+        # projects someone answered "An admin folder" for: never asked what kind of work they are again
+        self.folders = guide.marked_folders(list(self.projects))
+        # when each folded duplicate was folded (gate.merged_at): work it held then is not new work
+        self.merged_at = {
+            ws_id: profile.updated_at
+            for ws_id, profile in self.profiles.items()
+            if profile.merged_into_id and profile.merged_into_id != ws_id
+        }
+        self.merged_at.update(
+            Decision.objects.filter(kind=DecisionKind.MERGE, workspace_id__in=list(self.merged_at))
+            .order_by()
+            .values("workspace_id")
+            .annotate(latest=Max("created_at"))
+            .values_list("workspace_id", "latest")
+        )
         self.program_status = dict(
             ProgramProject.objects.filter(program__deleted_at__isnull=True).values_list("project_id", "program__status")
         )
@@ -578,6 +787,8 @@ class Steward:
                 "workspace_id", flat=True
             )
         )
+        # who is still an active member where: a card about a workspace goes only to someone in it
+        self.members = set(WorkspaceMember.objects.filter(is_active=True).values_list("workspace_id", "member_id"))
         self.admins = [
             uid
             for uid in InstanceAdmin.objects.filter(user__is_active=True, user__is_bot=False)
@@ -585,6 +796,7 @@ class Steward:
             .values_list("user_id", flat=True)
             if uid
         ]
+        self.admin_set = set(self.admins)
 
         live_items = Issue.issue_objects.filter(project__deleted_at__isnull=True, workspace__deleted_at__isnull=True)
         seeds = Q(name__in=sorted(rules.SEED_ISSUE_TITLES))
@@ -613,6 +825,7 @@ class Steward:
                 "start_date",
                 "target_date",
                 "updated_at",
+                "created_at",
             )
             if row["project_id"] in self.projects
         }
@@ -629,7 +842,11 @@ class Steward:
             cycle__end_date__gte=self.now,
         ).values_list("issue_id", "cycle_id"):
             self.item_cycles[issue_id].append(cycle_id)
-        cycle_ids = {cid for ids in self.item_cycles.values() for cid in ids}
+        self.cycle_items = defaultdict(set)
+        for issue_id, ids in self.item_cycles.items():
+            for cycle_id in ids:
+                self.cycle_items[cycle_id].add(issue_id)
+        cycle_ids = set(self.cycle_items)
         self.cycles = {c.id: c for c in Cycle.objects.filter(id__in=list(cycle_ids)).select_related("project")}
         self.ws_open = Counter(row["workspace_id"] for row in self.open_rows.values())
 
@@ -637,6 +854,12 @@ class Steward:
         self.open_nudges = list(Nudge.objects.filter(resolved_at__isnull=True, dismissed_at__isnull=True))
         self.snoozed = set(
             Nudge.objects.filter(dismissed_at__gte=self.now - guide.SNOOZE).values_list("user_id", "key")
+        )
+        # a batch summary someone snoozed (guide.raise_cycle_gaps) snoozes the gaps of the items in it
+        self.snoozed_summaries = list(
+            Nudge.objects.filter(kind="cycle_gaps", dismissed_at__gte=self.now - guide.SNOOZE).only(
+                "user_id", "key", "actions"
+            )
         )
 
     # ---------------------------------------------------------------- facts about the snapshot
@@ -664,17 +887,56 @@ class Steward:
         )
 
     def place(self, ws_id, project_id):
-        """gate.place_context, from the snapshot."""
+        """gate.place_context, from the snapshot: the same facts, so the steward and the guide
+        agree on what fails (a duplicate's work from before the fold, an intake Ops Desk)."""
         profile = self.profile(ws_id)
         merged = (
             profile.merged_into_id if profile and profile.merged_into_id and profile.merged_into_id != ws_id else None
         )
+        kind = profile.kind if profile else None
+        project_profile = self.project_profiles.get(project_id) if kind == PortfolioKind.INTAKE else None
         return {
-            "kind": profile.kind if profile else None,
+            "kind": kind,
             "status": profile.status if profile else None,
             "merged_into": str(merged) if merged else None,
+            "merged_at": self.merged_at.get(ws_id) if merged else None,
             "program_status": self.program_status.get(project_id),
+            "project_kind": project_profile.kind if project_profile else None,
         }
+
+    def project_today(self, project_id, pinned=True):
+        """Today where the project's team works (rules.zone_name), as of this run's start; or the
+        day the run was given (pinned), for previews."""
+        if pinned and self.pinned_today:
+            return self.pinned_today
+        zone = (self.projects.get(project_id) or {}).get("timezone")
+        return _project_today(zone, self.now, self.todays)
+
+    def is_member(self, user_id, ws_id):
+        """Still active in the workspace (a PMO admin always is, as in guide.in_workspace)."""
+        return bool(user_id) and (user_id in self.admin_set or (ws_id, user_id) in self.members)
+
+    def workspace_admin(self, ws_id):
+        """routing.workspace_admin, from the snapshot: its longest-standing active admin, else its
+        owner while still a member."""
+        admins = self.ws_admins.get(ws_id) or []
+        if admins:
+            return admins[0]
+        workspace = self.workspaces.get(ws_id)
+        return workspace["owner_id"] if workspace and ws_id in self.ws_owner_active else None
+
+    def decider(self, ws_id):
+        """Who can record a review for a workspace whose owner has left: its first active admin,
+        else the PMO admins."""
+        admins = self.ws_admins.get(ws_id) or []
+        return admins[:1] or list(self.admins)
+
+    def placement_receiver(self, ws_id, project_id, codes):
+        """guide.placement_receiver, worked out once per project and set of gaps."""
+        key = (ws_id, project_id, frozenset(codes))
+        if key not in self.deciders:
+            self.deciders[key] = guide.placement_receiver(ws_id, project_id, codes)
+        return self.deciders[key]
 
     def template_like(self, ws_id, project_id):
         profile = self.profile(ws_id)
@@ -723,7 +985,8 @@ class Steward:
     # ---------------------------------------------------------------- passes 1–3: work items
     def pass_items(self):
         """Active work that can't count (gate), work gone quiet (silent), and work past its date."""
-        self.failing = set()  # every active item failing the gate where the gate is on: for housekeeping
+        # every active item failing the gate where the gate is on, with its gaps: for housekeeping
+        self.failing = {}
         silent_before = self.now - datetime.timedelta(days=rules.SILENT_DAYS)
         for row in self.open_rows.values():
             ws_id, issue_id = row["workspace_id"], row["id"]
@@ -736,15 +999,23 @@ class Steward:
             if started or in_cycle:
                 action = rules.CYCLE if in_cycle else rules.START
                 violations = rules.gate_violations(
-                    len(owners), bool(row["target_date"]), self.place(ws_id, row["project_id"]), action
+                    len(owners),
+                    bool(row["target_date"]),
+                    self.place(ws_id, row["project_id"]),
+                    action,
+                    created_at=row["created_at"],
                 )
                 if violations:
-                    self.failing.add(issue_id)
+                    self.failing[issue_id] = violations
             if self.excluded(ws_id) or self.is_noise(row):
                 continue
             subject = self.ref(row)
             if violations:
-                receiver = owners[0] if len(owners) == 1 else self.lead_or_contact(row["project_id"])
+                if routing.placement_only(violations):
+                    # Fork addition: only where it sits is wrong, which the worker can't change
+                    receiver = self.placement_receiver(ws_id, row["project_id"], violations)
+                else:
+                    receiver = owners[0] if len(owners) == 1 else self.lead_or_contact(row["project_id"])
                 self.add(
                     Candidate(
                         "gate",
@@ -771,7 +1042,8 @@ class Steward:
                             issue_id=issue_id,
                         )
                     )
-            if row["target_date"] and row["target_date"] < self.today:
+            today = self.project_today(row["project_id"])
+            if row["target_date"] and row["target_date"] < today:
                 for owner in owners:
                     self.add(
                         Candidate(
@@ -780,28 +1052,46 @@ class Steward:
                             owner,
                             (row["target_date"], row["sequence_id"]),
                             subject,
-                            self._make_overdue(owner, issue_id),
+                            self._make_overdue(owner, issue_id, today),
                             target=("issue", issue_id),
                             issue_id=issue_id,
                         )
                     )
 
     def _make_gate(self, receiver):
-        return lambda issue: guide.raise_gate_nudge(issue, self.ctx_for(issue), receiver_id=receiver)
+        # route=False: the receiver was worked out above, with the guide's own rule
+        return lambda issue: guide.raise_gate_nudge(issue, self.ctx_for(issue), receiver_id=receiver, route=False)
 
     def _make_silent(self, owner):
         return lambda issue: raise_silent(issue, owner)
 
-    def _make_overdue(self, owner, issue_id):
-        return lambda issue: raise_overdue(issue, owner, self.today, cycle=self.cycle_for(issue_id))
+    def _make_overdue(self, owner, issue_id, today):
+        return lambda issue: raise_overdue(issue, owner, today, cycle=self.cycle_for(issue_id))
 
     # ---------------------------------------------------------------- pass 4: projects
     def pass_projects(self):
-        """Projects with open work that aren't classified yet, and classified ones missing setup."""
+        """Projects with open work that aren't classified yet, classified ones missing setup, finite
+        ones past their end date, and admin folders still holding work."""
         for project_id, row in self.projects.items():
             if self.excluded(row["workspace_id"]) or self.real_open(project_id) <= 0:
                 continue
             profile = self.project_profiles.get(project_id)
+            if project_id in self.folders and profile is None:
+                # Fork addition: its lead answered "An admin folder": not asked what it is again; a
+                # workspace admin is asked (again, once a snooze lapses) to empty and archive it
+                receiver = self.workspace_admin(row["workspace_id"])
+                self.add(
+                    Candidate(
+                        "folder",
+                        f"folder:{project_id}",
+                        receiver,
+                        (row["name"].lower(),),
+                        row["name"],
+                        self._make_folder(),
+                        target=("project", project_id),
+                    )
+                )
+                continue
             receiver = self.lead_or_contact(project_id)
             if profile is None:
                 self.add(
@@ -827,12 +1117,32 @@ class Steward:
                         target=("project", project_id),
                     )
                 )
+            elif steward_actions.is_late(profile, self.project_today(project_id)):
+                # Fork addition: finite, past its end date, work still open (the setup card above
+                # already offers the dates, so this only comes once the setup is complete)
+                self.add(
+                    Candidate(
+                        "project_late",
+                        f"project_late:{project_id}",
+                        receiver,
+                        (row["name"].lower(),),
+                        row["name"],
+                        self._make_project_late(receiver, self.project_today(project_id)),
+                        target=("project", project_id),
+                    )
+                )
 
     def _make_classify_project(self, receiver):
         return lambda project: guide.raise_classify_project(project, receiver)
 
     def _make_project_setup(self, receiver):
         return lambda project: guide.raise_project_setup(project, receiver)
+
+    def _make_project_late(self, receiver, today):
+        return lambda project: steward_actions.raise_project_late(project, receiver, today=today)
+
+    def _make_folder(self):
+        return lambda project: guide.raise_folder(project)
 
     # ---------------------------------------------------------------- pass 5: workspaces
     def pass_workspaces(self):
@@ -872,9 +1182,13 @@ class Steward:
             if not self.excluded(p.workspace_id)
         ]
         facts = hierarchy.program_facts_bulk(self.programs)
+        timing = program_timing(self.programs, self.now)
         self.program_open = set()
         for program in self.programs:
-            problems, plan = self.safely(program_gaps, program, facts[program.id], self.now) or ([], None)
+            problems, plan = self.safely(program_gaps, program, facts[program.id], self.now, timing[program.id]) or (
+                [],
+                None,
+            )
             if not problems:
                 continue
             self.program_open.add(program.id)
@@ -891,10 +1205,12 @@ class Steward:
                 )
 
     def program_receivers(self, program):
-        if program.owner_id:
+        """Its Program Lead; else its Portfolio's owner; else the PMO admins. Fork addition: only
+        people still active in the program's workspace: someone who left is passed over."""
+        if self.is_member(program.owner_id, program.workspace_id):
             return [program.owner_id]
         profile = self.profile(program.workspace_id)
-        if profile and profile.owner_id:
+        if profile and self.is_member(profile.owner_id, program.workspace_id):
             return [profile.owner_id]
         return list(self.admins)
 
@@ -934,7 +1250,8 @@ class Steward:
         for cluster in clusters:
             members = cluster["ids"]
             names = dict(zip(members, cluster["names"]))
-            standing = [m for m in members if self.standing_portfolio(m)]
+            # only Portfolios where the PMO is switched on (not "off") are offered to fold into
+            standing = [m for m in members if self.standing_portfolio(m) and self.mode(m) != "off"]
             if not standing:
                 continue  # nothing to fold into yet: classifying the workspaces comes first
 
@@ -945,7 +1262,7 @@ class Steward:
                 pinned = [m for m in members if str(m) in asked[admin]]
                 fold = pinned[0] if pinned else self.pick_fold(members, targets_for)
                 targets = targets_for(fold) if fold else []
-                if not targets:
+                if not targets or self.settled_pair(fold, targets):
                     continue
                 self.add(
                     Candidate(
@@ -962,7 +1279,7 @@ class Steward:
         """Which workspace of a cluster to suggest folding: one that isn't a standing Portfolio
         first (unclassified, personal, intake); else the Portfolio with the least open work, the
         newer one on a tie. Only a suggestion: the admin can say they're different clients."""
-        options = [m for m in members if targets_for(m)]
+        options = [m for m in members if targets_for(m) and not self.settled_pair(m, targets_for(m))]
         if not options:
             return None
         oldest = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
@@ -974,6 +1291,14 @@ class Steward:
                 -(self.workspaces[m]["created_at"] or oldest).timestamp(),
             ),
         )
+
+    def settled_pair(self, fold, targets):
+        """Fork addition: guide._resolve_duplicates' own test for a settled card: everyone in it is
+        classified and at most one of them is a standing Portfolio (someone already said what the
+        other one is, a personal or intake workspace). Asking would be settled at the admin's next
+        poll and asked again the next night, every night."""
+        ids = [fold, *targets]
+        return all(i in self.profiles for i in ids) and sum(1 for i in ids if self.standing_portfolio(i)) <= 1
 
     def _make_duplicates(self, fold, targets, admin):
         return lambda _: raise_duplicates(fold, targets, admin)
@@ -1002,57 +1327,86 @@ class Steward:
                     )
             elif review_due(profile.last_reviewed_at, self.now):
                 self.review_open.add(f"review:{ws_id}")
-                self.add(
-                    Candidate(
-                        "review",
-                        f"review:{ws_id}",
-                        profile.owner_id,
-                        (1, name.lower()),
-                        name,
-                        self._make_portfolio_review(profile),
-                        target=("workspace", ws_id),
+                for receiver in self.reviewers(profile.owner_id, ws_id):
+                    self.add(
+                        Candidate(
+                            "review",
+                            f"review:{ws_id}",
+                            receiver,
+                            (1, name.lower()),
+                            name,
+                            self._make_portfolio_review(profile, receiver),
+                            target=("workspace", ws_id),
+                        )
                     )
-                )
         for program in self.programs:
             if program.owner_id and review_due(program.last_reviewed_at, self.now):
                 key = f"review:program:{program.id}"
                 self.review_open.add(key)
-                self.add(
-                    Candidate(
-                        "review",
-                        key,
-                        program.owner_id,
-                        (2, program.code.lower()),
-                        f"[{program.code}] {program.name}",
-                        self._make_program_review(program),
+                for receiver in self.reviewers(program.owner_id, program.workspace_id):
+                    self.add(
+                        Candidate(
+                            "review",
+                            key,
+                            receiver,
+                            (2, program.code.lower()),
+                            f"[{program.code}] {program.name}",
+                            self._make_program_review(program, receiver),
+                        )
                     )
-                )
+
+    def reviewers(self, owner_id, ws_id):
+        """Who is asked for a stale review: its owner while still in the workspace. Fork addition:
+        for an owner who has left, someone who may record the review in their place (decider)."""
+        return [owner_id] if self.is_member(owner_id, ws_id) else self.decider(ws_id)
 
     def _make_portfolio_owner(self, admin, others):
         return lambda workspace: raise_portfolio_owner(workspace, admin, others)
 
-    def _make_portfolio_review(self, profile):
-        return lambda workspace: raise_review(
-            profile.owner_id, workspace=workspace, last_reviewed_at=profile.last_reviewed_at
-        )
+    def _make_portfolio_review(self, profile, receiver):
+        return lambda workspace: raise_review(receiver, workspace=workspace, last_reviewed_at=profile.last_reviewed_at)
 
-    def _make_program_review(self, program):
-        return lambda _: raise_review(program.owner_id, program=program)
+    def _make_program_review(self, program, receiver):
+        return lambda _: raise_review(receiver, program=program)
+
+    # ---------------------------------------------------------------- pass 9: teams
+    def pass_teams(self):
+        """Fork addition: the five core teams (audit §6.1) missing, or without a lead → one card for
+        each PMO admin. Teams are how the rollup balances work; nobody else can set them up."""
+        if not self.admins:
+            return
+        gaps = steward_actions.team_gaps()
+        if not gaps["problems"]:
+            return
+        for admin in self.admins:
+            self.add(Candidate("teams", "teams", admin, (0,), "Teams", self._make_teams(admin, gaps)))
+
+    def _make_teams(self, admin, gaps):
+        return lambda _: steward_actions.raise_teams(admin, gaps)
 
     # ---------------------------------------------------------------- housekeeping
     def still_open(self, nudge):
         """True when the snapshot shows the nudge's gap is still there. Only ever short-circuits
         "keep it": anything else goes to the guide's own resolver, which has the final say."""
         kind = nudge.kind
+        if nudge.workspace_id and not self.is_member(nudge.user_id, nudge.workspace_id):
+            return False  # they've left: the guide closes the card as it stands (guide.refresh)
         if kind == "gate":
-            return nudge.issue_id in self.failing
+            codes = self.failing.get(nudge.issue_id)
+            row = self.open_rows.get(nudge.issue_id)
+            if not codes or row is None:
+                return False
+            if routing.placement_only(codes):
+                # only where it sits is left: the card stays with whoever can settle that
+                return nudge.user_id == self.placement_receiver(row["workspace_id"], row["project_id"], codes)
+            return True
         if kind in ("silent", "overdue"):
             row = self.open_rows.get(nudge.issue_id)
             if row is None or self.excluded(row["workspace_id"]):
                 return False
             if kind == "silent":
                 return row["state__group"] == rules.STARTED and row["updated_at"] <= nudge.created_at
-            today = timezone.localdate()
+            today = self.project_today(row["project_id"], pinned=False)
             if not (row["target_date"] and row["target_date"] < today):
                 return False
             # still overdue; kept as it is only while its dates and title are today's (refresh_overdue)
@@ -1067,7 +1421,7 @@ class Steward:
                 return False
             profile = self.project_profiles.get(nudge.project_id)
             if kind == "classify_project":
-                return profile is None
+                return profile is None and nudge.project_id not in self.folders
             return bool(profile and guide.setup_gaps(SimpleNamespace(project_lead_id=row["project_lead_id"]), profile))
         if kind == "classify_workspace":
             return nudge.workspace_id in self.workspaces and nudge.workspace_id not in self.profiles
@@ -1092,9 +1446,19 @@ class Steward:
         if not self.dry_run:
             for nudge in rows:
                 if self.safely(self.still_open, nudge):
+                    if nudge.kind == "silent":
+                        self.safely(self.current_silent_buttons, nudge)
                     continue
                 if self.safely(guide.refresh, nudge):
                     self.summary["resolved"] += 1
+
+    def current_silent_buttons(self, nudge):
+        """A "Still on it?" card raised while its button only snoozed gets today's buttons, so the
+        answer is kept the moment it's given."""
+        wanted = silent_actions(nudge.url)
+        if nudge.actions != wanted:
+            Nudge.objects.filter(pk=nudge.pk).update(actions=wanted)
+            nudge.actions = wanted
 
     # ---------------------------------------------------------------- choosing and raising
     def choose(self):
@@ -1104,6 +1468,11 @@ class Steward:
         self.open_count = Counter(n.user_id for n in still)
         open_keys = {(n.user_id, n.key) for n in still}
         open_items = {(n.user_id, n.issue_id) for n in still if n.kind in ITEM_KINDS}
+        # Fork addition: a batch summary (guide.raise_cycle_gaps: "6 items in S1 can't count yet") is
+        # the card for each item in it, for the person it went to: no card per item on top of it. A
+        # snoozed summary snoozes the same gaps, as a snoozed card about one item would.
+        open_items |= self.summary_items(n for n in still if n.kind == "cycle_gaps")
+        snoozed_items = self.summary_items(self.snoozed_summaries)
         receivers = {c.user_id for c in self.candidates}
         active = set(
             User.objects.filter(id__in=list(receivers), is_active=True, is_bot=False).values_list("id", flat=True)
@@ -1123,7 +1492,7 @@ class Steward:
                 if (user_id, c.key) in open_keys:
                     self.summary["kept"] += 1
                     continue
-                if (user_id, c.key) in self.snoozed:
+                if (user_id, c.key) in self.snoozed or (c.kind == "gate" and (user_id, c.issue_id) in snoozed_items):
                     self.summary["snoozed"] += 1
                     continue
                 if c.issue_id and ((user_id, c.issue_id) in open_items or c.issue_id in issues):
@@ -1133,6 +1502,36 @@ class Steward:
                 picked.append(c)
             chosen[user_id] = picked
         return chosen
+
+    def summary_items(self, nudges):
+        """(user id, item id) for every item the batch summaries hold. A summary from before the
+        batch was kept on it (guide.cycle_card_items gives None) holds its whole cycle."""
+        out = set()
+        for nudge in nudges:
+            ids, _ = guide.cycle_card_items(nudge)
+            if ids is None:
+                parts = nudge.key.split(":")
+                items = self.cycle_items.get(_uuid(parts[1]) if len(parts) > 1 else None, ())
+            else:
+                items = [_uuid(i) for i in ids]
+            out.update((nudge.user_id, item) for item in items if item)
+        return out
+
+    def raised_today(self):
+        """{user id: cards the PMO raised them today}: since midnight on the PMO's calendar
+        (settings.PMO_TIME_ZONE), by the guide or by any steward run. Notices and refusals are not
+        asks, so they don't count."""
+        start = self.now.astimezone(pmo_zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+        return Counter(
+            dict(
+                Nudge.objects.filter(created_at__gte=start, level=NudgeLevel.ACTION)
+                .exclude(kind__in=NOT_ESCALATED)
+                .order_by()
+                .values("user_id")
+                .annotate(n=Count("id"))
+                .values_list("user_id", "n")
+            )
+        )
 
     def load_targets(self, candidates):
         want = defaultdict(set)
@@ -1159,11 +1558,17 @@ class Steward:
         # gap closed a moment ago) makes room for the next one, which is loaded on its own
         first = [c for picked in chosen.values() for c in picked[: self.cap + 2]]
         targets = {} if self.dry_run else self.load_targets(first)
+        # Fork addition: the cap is per person per day, not per run: a second run the same day (by
+        # hand, after the daily one) only tops up to it
+        already = self.raised_today()
         raised_by_kind = Counter()
         people = 0
         for user_id, picked in chosen.items():
             raised = 0
-            room = min(self.cap, max(0, OPEN_CEILING - self.open_count.get(user_id, 0)))
+            room = min(
+                max(0, self.cap - already.get(user_id, 0)),
+                max(0, OPEN_CEILING - self.open_count.get(user_id, 0)),
+            )
             for index, c in enumerate(picked):
                 if raised >= room:
                     self.summary["held"] += len(picked) - index
@@ -1194,7 +1599,11 @@ class Steward:
     def escalate(self):
         """A nudge about a work item that sat unanswered for a day goes to the person's Plane inbox,
         once. Notices are never escalated, nor anything where the steward stays quiet (excluded), nor
-        anything already settled: each is checked against live data first."""
+        anything already settled: each is checked against live data first. Nor a gap only in where
+        the work sits: that is settled by a decision at the review, not by chasing anyone's inbox.
+
+        "A day" is ESCALATE_AFTER less ESCALATE_SLACK, so what yesterday's run raised is posted by
+        today's run, not tomorrow's."""
         rows = (
             Nudge.objects.filter(
                 resolved_at__isnull=True,
@@ -1202,7 +1611,7 @@ class Steward:
                 notified_at__isnull=True,
                 level=NudgeLevel.ACTION,
                 issue_id__isnull=False,
-                created_at__lte=self.now - ESCALATE_AFTER,
+                created_at__lte=self.now - (ESCALATE_AFTER - ESCALATE_SLACK),
                 user__is_active=True,
             )
             .exclude(kind__in=NOT_ESCALATED)
@@ -1211,6 +1620,8 @@ class Steward:
         posted = Counter()
         for nudge in rows:
             if self.excluded(nudge.workspace_id):
+                continue
+            if nudge.kind == "gate" and routing.placement_only(self.failing.get(nudge.issue_id, ())):
                 continue
             if posted[nudge.user_id] >= self.cap:
                 self.summary["escalation_held"] += 1

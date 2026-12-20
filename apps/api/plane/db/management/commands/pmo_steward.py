@@ -2,13 +2,16 @@
 #
 #   python manage.py pmo_steward                 ask about today's gaps now, print the summary
 #   python manage.py pmo_steward --dry-run       print what it would raise and post; change nothing
-#   python manage.py pmo_steward --cap 3         at most 3 new nudges per person this run
+#   python manage.py pmo_steward --cap 3         at most 3 new nudges per person today, counting
+#                                                cards already raised since midnight (PMO calendar)
 #   python manage.py pmo_steward --today 2027-01-04 --dry-run
 #                                                measure "overdue" against another day (to preview)
 #
 # Celery beat runs the same pass daily (plane/celery.py, "pmo-steward-daily"). Running it by hand
 # is safe at any time: a gap already asked about is not asked twice, a snoozed one stays snoozed,
-# and the inbox hears about each unanswered nudge only once.
+# the inbox hears about each unanswered nudge only once, and a second run while one is still going
+# does nothing (the summary says ok: false, skipped). The cap is per person per day, so running it
+# again the same day can't pile more cards on anyone.
 import datetime
 import json
 
@@ -20,7 +23,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--dry-run", action="store_true", help="Print what would be raised; write nothing.")
-        parser.add_argument("--cap", type=int, default=None, help="New nudges per person this run (default 5).")
+        parser.add_argument("--cap", type=int, default=None, help="New nudges per person per day (default 5).")
         parser.add_argument("--today", default=None, help="The date overdue is measured against (YYYY-MM-DD).")
 
     def handle(self, *args, **options):

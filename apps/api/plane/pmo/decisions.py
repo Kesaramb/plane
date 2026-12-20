@@ -5,9 +5,15 @@
 #
 # A status field says where things stand; it can't say who moved it, when, or why, and a weekly
 # review that leaves no trace can't be checked next week. So the meeting records a Decision, and
-# recording it is the same act as making it: the effect is applied in the same transaction (a
-# paused portfolio's entry gate stops new cycle work at once), and the Decision row keeps
-# {field: [old, new]} with the person who decided.
+# recording it is the same act as making it: the effect is applied in the same transaction, and
+# the Decision row keeps {field: [old, new]} with the person who decided.
+#
+# WHAT A PAUSE OR A KILL REALLY DOES
+# It changes the status the entry gate reads, and what that means depends on the workspace's gate
+# mode (gate.py): in "enforce" new work there can't start or join a cycle; in "guide" nothing is
+# refused, and the PMO asks the person who decides (the Portfolio owner, the Program Lead) about new
+# work started or planned there; with the gate "off" it is a record only. The message returned to
+# the meeting says which of these happened, so nobody leaves believing work stopped when it didn't.
 #
 # Any decision is also a review: the portfolio's or program's last_reviewed_at moves with it, so
 # "reviewed, no change" is only needed when nothing changed.
@@ -16,10 +22,12 @@
 #   a portfolio   its owner, a workspace admin, or a PMO (instance) admin
 #   a program     its Program Lead, an admin of its workspace, or a PMO admin
 #   a project     its lead, a project or workspace admin, or a PMO admin
-# Someone who can't see the workspace is told it doesn't exist, the same as everywhere else.
+# Someone who can't see the workspace (or, for a project, can't read its work) is told it doesn't
+# exist, the same as everywhere else.
 import datetime
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from plane.db.models import (
@@ -36,7 +44,7 @@ from plane.db.models import (
     Workspace,
 )
 
-from . import hierarchy, rules
+from . import gate, hierarchy, rules
 
 # What each decision does to a portfolio's or a program's status.
 PORTFOLIO_STATUS = {
@@ -80,6 +88,24 @@ def _date(value):
 def _visible(scope, workspace_id):
     ids = scope.get("workspace_ids")
     return ids is None or workspace_id in ids
+
+
+def _project_visible(scope, project):
+    """The workspace is in scope, and the caller may read the project's work (hierarchy.scope_for)."""
+    ids = scope.get("project_ids")
+    return _visible(scope, project.workspace_id) and (ids is None or project.id in ids)
+
+
+def gate_mode(workspace_id):
+    """The entry gate's mode in a workspace, as the gate resolves it. A workspace whose gate guides
+    while the guide itself is switched off (PMO_GUIDE_ENABLED=0) asks nobody: that reads as "off"."""
+    from . import guide
+
+    own = PortfolioProfile.objects.filter(workspace_id=workspace_id).values_list("work_gate", flat=True).first()
+    mode = rules.resolve_mode(own, gate.default_mode())
+    if mode == "guide" and not guide.guidance_enabled():
+        return "off"
+    return mode
 
 
 def _is_workspace_admin(user_id, workspace_id):
@@ -177,15 +203,28 @@ def _portfolio(user, data, scope, kind, note):
         profile.save()
 
     decision = Decision.objects.create(workspace=workspace, kind=kind, note=note, changes=changes, decided_by=user)
-    return decision, _portfolio_message(workspace.name, kind)
+    mode = gate_mode(workspace.id) if kind in (DecisionKind.PAUSE, DecisionKind.KILL) else None
+    return decision, _portfolio_message(workspace.name, kind, mode)
 
 
-def _portfolio_message(name, kind):
+def _new_work(mode, who, where="there", until=""):
+    """What a pause or a kill means for new work, by the workspace's gate mode (see the note at the
+    top). It follows the sentence that says what was decided."""
+    if mode == "enforce":
+        return f"New work {where} can't start or join a cycle{until}."
+    if mode == "guide":
+        return f"Nothing is blocked: when someone starts or plans new work {where}, the PMO asks {who} about it."
+    return "The work gate is off for this workspace, so this is a record only: nobody is stopped or asked."
+
+
+def _portfolio_message(name, kind, mode=None):
+    if kind == DecisionKind.PAUSE:
+        return f"{name} is paused. " + _new_work(mode, "the Portfolio owner", until=" until it's resumed")
+    if kind == DecisionKind.KILL:
+        return f"{name} is closed and leaves the review lists. " + _new_work(mode, "the Portfolio owner")
     return {
         DecisionKind.START: f"{name} is active. Work there can enter cycles.",
         DecisionKind.RESUME: f"{name} is active again. Work there can enter cycles.",
-        DecisionKind.PAUSE: f"{name} is paused. New work there won't enter cycles until it's resumed.",
-        DecisionKind.KILL: f"{name} is closed. It leaves the review lists; move any live work to an active Portfolio.",
         DecisionKind.ARCHIVE: f"{name} is archived and leaves the review lists.",
         DecisionKind.REALLOCATE: f"Reallocation recorded for {name}.",
         DecisionKind.REVIEWED: f"{name} marked as reviewed.",
@@ -231,7 +270,8 @@ def _program(user, data, scope, kind, note):
     decision = Decision.objects.create(
         workspace_id=program.workspace_id, program=program, kind=kind, note=note, changes=changes, decided_by=user
     )
-    return decision, _program_message(label, kind, program)
+    mode = gate_mode(program.workspace_id) if kind in (DecisionKind.PAUSE, DecisionKind.KILL) else None
+    return decision, _program_message(label, kind, program, mode)
 
 
 def _require_anchor_done(program):
@@ -256,13 +296,15 @@ def _require_anchor_done(program):
         )
 
 
-def _program_message(label, kind, program):
+def _program_message(label, kind, program, mode=None):
+    if kind == DecisionKind.PAUSE:
+        return f"{label} is paused. " + _new_work(mode, "the Program Lead", "in its projects", " until it's resumed")
+    if kind == DecisionKind.KILL:
+        return f"{label} is cancelled. " + _new_work(mode, "the Program Lead", "in its projects")
     return {
         DecisionKind.START: f"{label} is active.",
         DecisionKind.RESUME: f"{label} is active again.",
-        DecisionKind.PAUSE: f"{label} is paused. New work in its projects won't enter cycles until it's resumed.",
         DecisionKind.DONE: f"{label} is done: its outcome happened.",
-        DecisionKind.KILL: f"{label} is cancelled.",
         DecisionKind.RETARGET: f"{label} now targets {program.target_date:%d %b %Y}." if program.target_date else "",
         DecisionKind.REALLOCATE: f"Reallocation recorded for {label}.",
         DecisionKind.REVIEWED: f"{label} marked as reviewed.",
@@ -272,7 +314,7 @@ def _program_message(label, kind, program):
 def _project(user, data, scope, kind, note):
     project_id = hierarchy._uuid(data["project"])
     project = Project.objects.filter(id=project_id).select_related("workspace").first() if project_id else None
-    if project is None or not _visible(scope, project.workspace_id):
+    if project is None or not _project_visible(scope, project):
         raise DecisionError("No project you can see has that id.", 404)
     if not can_decide_project(user, project):
         raise DecisionError("Only the project's lead, an admin or a PMO admin can record this.", 403)
@@ -306,14 +348,16 @@ def _project(user, data, scope, kind, note):
     return decision, message
 
 
-def serialize(decision):
-    """A Decision (model instance, with workspace/program/project/decided_by loaded) as JSON."""
+def serialize(decision, admin=True):
+    """A Decision (model instance, with workspace/program/project/decided_by loaded) as JSON.
+    admin: whether the reader is a PMO admin; for anyone else the changes that name other
+    workspaces are left out (hierarchy.decision_changes)."""
     by = decision.decided_by
     return {
         "id": str(decision.id),
         "kind": decision.kind,
         "note": decision.note,
-        "changes": decision.changes or {},
+        "changes": hierarchy.decision_changes(decision.changes, admin),
         "decided_by": (
             {
                 "id": str(by.id),
@@ -345,11 +389,15 @@ def serialize(decision):
 
 def recent(scope, workspace_slug=None, program_id=None, limit=50):
     """Recent decisions the caller may see, newest first. ?workspace narrows to a workspace and the
-    duplicates folded into it; ?program to one program."""
+    duplicates folded into it; ?program to one program. A decision about a project is shown only
+    to people who may read that project's work."""
     qs = Decision.objects.select_related("workspace", "program", "project", "decided_by").order_by("-created_at")
     ids = scope.get("workspace_ids")
     if ids is not None:
         qs = qs.filter(workspace_id__in=ids)
+    project_ids = scope.get("project_ids")
+    if project_ids is not None:
+        qs = qs.filter(Q(project_id__isnull=True) | Q(project_id__in=project_ids))
     if workspace_slug:
         workspace_id = Workspace.objects.filter(slug=workspace_slug).values_list("id", flat=True).first()
         if workspace_id is None or not _visible(scope, workspace_id):
@@ -362,4 +410,5 @@ def recent(scope, workspace_slug=None, program_id=None, limit=50):
         limit = max(1, min(int(limit), 200))
     except (TypeError, ValueError):
         limit = 50
-    return [serialize(d) for d in qs[:limit]]
+    admin = bool(scope.get("admin"))
+    return [serialize(d, admin=admin) for d in qs[:limit]]

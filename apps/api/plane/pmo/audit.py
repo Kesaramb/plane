@@ -23,10 +23,12 @@ import datetime
 import re
 
 from django.conf import settings
-from django.db.models import Count, Q
+from django.db.models import Count, Max, Q
 from django.utils import timezone
 
 from plane.db.models import (
+    Decision,
+    DecisionKind,
     Issue,
     PortfolioKind,
     PortfolioProfile,
@@ -40,7 +42,7 @@ from plane.db.models import (
     WorkspaceMember,
 )
 
-from . import gate, hierarchy, rules
+from . import gate, guide, hierarchy, rules
 from .plan import _reads_as_code, find_workspace
 
 CLOSED = (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
@@ -48,6 +50,8 @@ SHOW_REFS = 5
 # "[BL] Booking Platforms": a project name that already says which program it belongs to. A bracket
 # of ordinary words ("[Draft] …") is not a code (plan._reads_as_code), so it groups nothing.
 PREFIX_RE = re.compile(r"^\s*\[([A-Za-z0-9 \-]{1,16})\]")
+# Why a project someone already answered "An admin folder" for is proposed for archiving.
+MARKED_FOLDER = 'its lead or an admin answered "An admin folder" when the PMO asked: archive it'
 
 
 def scope_ids(slug=None):
@@ -64,7 +68,10 @@ class Facts:
 
     def __init__(self, workspace_ids=None, today=None):
         self.scope = workspace_ids
-        self.today = today or timezone.localdate()
+        # Overdue is measured against each project's own today (hierarchy.project_todays), as the
+        # rollup does; a given `today` pins every project to it. self.today is the PMO's calendar.
+        self.fixed_today = today
+        self.today = today or hierarchy.pmo_today()
         self.now = timezone.now()
 
     def load(self):
@@ -80,17 +87,40 @@ class Facts:
 
         self.projects, self.archived = {}, {}
         rows = Project.objects.filter(workspace_id__in=list(self.workspaces)).values(
-            "id", "name", "identifier", "workspace_id", "archived_at", "project_lead_id", "project_lead__email"
+            "id",
+            "name",
+            "identifier",
+            "workspace_id",
+            "archived_at",
+            "project_lead_id",
+            "project_lead__email",
+            "timezone",
         )
         for row in rows.order_by("name"):
             (self.archived if row["archived_at"] else self.projects)[row["id"]] = row
         self.project_profiles = {
             p.project_id: p for p in ProjectProfile.objects.filter(project_id__in=list(self.projects))
         }
+        # projects someone already called an admin folder when the PMO asked (guide.marked_folders),
+        # unless the project was classified after that answer: the later word stands
+        self.folders = guide.marked_folders(self.projects)
+        reclassified = self.folders & set(self.project_profiles)
+        if reclassified:
+            answered = dict(
+                Decision.objects.filter(
+                    kind=DecisionKind.ARCHIVE, project_id__in=list(reclassified), changes__has_key=guide.FOLDER
+                )
+                .order_by()
+                .values("project_id")
+                .annotate(at=Max("created_at"))
+                .values_list("project_id", "at")
+            )
+            self.folders -= {pid for pid in reclassified if self.project_profiles[pid].updated_at > answered[pid]}
 
         open_q = Q(state__group__in=rules.OPEN_GROUPS)
         silent_before = self.now - datetime.timedelta(days=rules.SILENT_DAYS)
         self.counts = {}
+        overdue = hierarchy.overdue_q(hierarchy.project_todays(self.projects.values(), self.fixed_today))
         aggregate = (
             Issue.issue_objects.filter(project_id__in=list(self.projects))
             .annotate(owners=hierarchy.live_owner_count())
@@ -100,7 +130,7 @@ class Facts:
                 total=Count("id"),
                 open=Count("id", filter=open_q),
                 in_progress=Count("id", filter=Q(state__group=rules.STARTED)),
-                overdue=Count("id", filter=open_q & Q(target_date__lt=self.today)),
+                overdue=Count("id", filter=open_q & overdue),
                 silent=Count("id", filter=Q(state__group=rules.STARTED, updated_at__lt=silent_before)),
                 unassigned_open=Count("id", filter=open_q & Q(owners=0)),
                 no_due_date_open=Count("id", filter=open_q & Q(target_date__isnull=True)),
@@ -254,7 +284,7 @@ def audit(workspace_slug=None, today=None):
     """The structural audit as a dict (the command prints it, or dumps it with --json)."""
     ids = scope_ids(workspace_slug)
     facts = Facts(ids, today).load()
-    rollup = hierarchy.build_hierarchy(viewer=None, workspace_ids=ids, today=facts.today)
+    rollup = hierarchy.build_hierarchy(viewer=None, workspace_ids=ids, today=facts.fixed_today)
     return {
         "generated_at": facts.now.isoformat(),
         "today": facts.today.isoformat(),
@@ -371,7 +401,7 @@ def _classification(facts, rollup):
         )
     unclassified_projects, folders = [], []
     for pid, row in facts.projects.items():
-        kind, why = rules.suggest_project_kind(row["name"])
+        kind, why = ("folder", MARKED_FOLDER) if pid in facts.folders else rules.suggest_project_kind(row["name"])
         if kind == "folder":
             folders.append({**facts.project_brief(pid), "reason": why})
         if pid in facts.project_profiles or facts.noise(row["workspace_id"]):
@@ -549,9 +579,11 @@ def suggest(workspace_slug=None, today=None):
                 }
             )
             continue
-        if pid in facts.project_profiles:
+        marked = pid in facts.folders
+        if pid in facts.project_profiles and not marked:
             continue
-        kind, why = rules.suggest_project_kind(row["name"])
+        # Fork addition: an "An admin folder" answer is a person's word, and outranks a guess from the name.
+        kind, why = ("folder", MARKED_FOLDER) if marked else rules.suggest_project_kind(row["name"])
         entry = {
             "workspace": workspace["slug"],
             "project": row["identifier"],

@@ -6,7 +6,9 @@ import pytest
 from django.utils import timezone
 from rest_framework import status
 
-from plane.db.models import Decision, PortfolioProfile, Program, ProjectProfile, State
+from plane.app.views.pmo_hierarchy import DecisionThrottle
+from plane.db.models import Decision, Nudge, PortfolioProfile, Program, Project, ProjectProfile, State
+from plane.pmo import gate, guide
 from plane.tests.unit.pmo import hierarchy_world as w
 
 HIERARCHY = "/api/pmo/hierarchy/"
@@ -166,7 +168,9 @@ class TestPortfolioDecisions:
     def test_bad_requests_say_what_to_do(self, api_client, world):
         client = client_for(api_client, world["alex"])
         assert "Say what was decided" in client.post(DECISIONS, {"workspace": "acme"}, format="json").json()["error"]
-        both = client.post(DECISIONS, {"workspace": "acme", "program": str(world["program"].id), "kind": "pause"})
+        both = client.post(
+            DECISIONS, {"workspace": "acme", "program": str(world["program"].id), "kind": "pause"}, format="json"
+        )
         assert "one workspace, program or project" in both.json()["error"]
         wrong = client.post(DECISIONS, {"workspace": "acme", "kind": "done"}, format="json")
         assert wrong.status_code == 400 and "For a Portfolio" in wrong.json()["error"]
@@ -218,7 +222,9 @@ class TestProgramDecisions:
         reviewed = client.post(DECISIONS, {"program": pid, "kind": "reviewed"}, format="json")
         assert reviewed.status_code == 201
         assert Program.objects.get(pk=pid).last_reviewed_at is not None
-        killed = client.post(DECISIONS, {"program": pid, "kind": "kill", "note": "Outcome no longer wanted"})
+        killed = client.post(
+            DECISIONS, {"program": pid, "kind": "kill", "note": "Outcome no longer wanted"}, format="json"
+        )
         assert killed.status_code == 201
         assert Program.objects.get(pk=pid).status == "cancelled"
 
@@ -275,7 +281,9 @@ class TestProjectDecisionsAndListing:
         alex.post(DECISIONS, {"workspace": "acme", "kind": "pause"}, format="json")
         riley = w.person("riley-2")
         w.join(world["orchid"], riley, role=20)
-        client_for(api_client, world["riley"]).post(DECISIONS, {"workspace": "orchid", "kind": "reviewed"})
+        client_for(api_client, world["riley"]).post(
+            DECISIONS, {"workspace": "orchid", "kind": "reviewed"}, format="json"
+        )
 
         mine = client_for(api_client, world["casey"]).get(DECISIONS).json()["results"]
         assert [d["kind"] for d in mine] == ["pause", "reviewed"]
@@ -285,3 +293,144 @@ class TestProjectDecisionsAndListing:
 
         hierarchy = client_for(api_client, world["alex"]).get(HIERARCHY).json()
         assert [d["kind"] for d in hierarchy["portfolios"][0]["decisions"]] == ["pause", "reviewed"]
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+class TestDecisionsAreJsonAndRateLimited:
+    """Recording a decision can close a whole Portfolio, and session auth in this fork skips
+    Django's CSRF check: a cross-site HTML form can only send form encodings, so only JSON is taken."""
+
+    def test_a_form_post_records_nothing(self, api_client, world):
+        client = client_for(api_client, world["alex"])
+        assert client.post(DECISIONS, {"workspace": "acme", "kind": "kill"}).status_code == 415
+        urlencoded = client.post(
+            DECISIONS, "workspace=acme&kind=kill", content_type="application/x-www-form-urlencoded"
+        )
+        assert urlencoded.status_code == 415 and urlencoded.json() == {"error": "Send JSON."}
+        plain = client.post(DECISIONS, '{"workspace": "acme", "kind": "kill"}', content_type="text/plain")
+        assert plain.status_code == 415
+        assert not Decision.objects.exists()
+        assert PortfolioProfile.objects.get(workspace=world["acme"]).status == "active"
+
+    def test_a_json_body_that_is_not_an_object_is_a_400(self, api_client, world):
+        response = client_for(api_client, world["alex"]).post(DECISIONS, ["acme"], format="json")
+        assert response.status_code == 400 and not Decision.objects.exists()
+
+    def test_recording_is_rate_limited_and_reading_is_not(self, api_client, world, monkeypatch):
+        monkeypatch.setattr(DecisionThrottle, "rate", "2/minute")
+        client = client_for(api_client, world["alex"])
+        codes = [
+            client.post(DECISIONS, {"workspace": "acme", "kind": "reviewed"}, format="json").status_code
+            for _ in range(3)
+        ]
+        assert codes == [201, 201, 429]
+        assert all(client.get(DECISIONS).status_code == 200 for _ in range(3))
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+class TestWhatAPauseSays:
+    """The confirmation says what will happen, which depends on the work gate's mode."""
+
+    def _pause_then_try_a_cycle(self, api_client, world, target):
+        boss = w.make_admin(w.person("morgan"))
+        response = client_for(api_client, boss).post(DECISIONS, {**target, "kind": "pause"}, format="json")
+        assert response.status_code == 201, response.json()
+        today = timezone.localdate()
+        sprint = w.cycle(world["booking"], world["alex"], today - DAY, today + 9 * DAY, "Sprint 1")
+        issue = w.item(world["booking"], "New work", owners=[world["casey"]], due=today + DAY)
+        return response.json()["message"], gate.guard_cycle_add(sprint, [issue.id])
+
+    def test_in_guide_mode_nothing_is_blocked_and_it_says_so(self, api_client, world):
+        message, refused = self._pause_then_try_a_cycle(api_client, world, {"workspace": "acme"})
+        assert refused is None
+        assert message == (
+            "Acme is paused. Nothing is blocked: when someone starts or plans new work there, "
+            "the PMO asks the Portfolio owner about it."
+        )
+
+    def test_in_enforce_mode_new_work_is_stopped_and_it_says_so(self, api_client, world):
+        PortfolioProfile.objects.filter(workspace=world["acme"]).update(work_gate="enforce")
+        message, refused = self._pause_then_try_a_cycle(api_client, world, {"workspace": "acme"})
+        assert refused is not None
+        assert message == "Acme is paused. New work there can't start or join a cycle until it's resumed."
+
+    def test_with_the_gate_off_it_is_a_record_only(self, api_client, world, settings):
+        settings.PMO_WORK_GATE = "off"
+        message, refused = self._pause_then_try_a_cycle(api_client, world, {"workspace": "acme"})
+        assert refused is None
+        assert "record only" in message and "can't" not in message
+
+    def test_a_guide_that_is_switched_off_asks_nobody(self, api_client, world, settings):
+        settings.PMO_GUIDE_ENABLED = False
+        assert not guide.guidance_enabled()
+        message, _ = self._pause_then_try_a_cycle(api_client, world, {"workspace": "acme"})
+        assert "record only" in message
+
+    def test_a_paused_or_cancelled_program_says_the_same(self, api_client, world):
+        pid = str(world["program"].id)
+        message, refused = self._pause_then_try_a_cycle(api_client, world, {"program": pid})
+        assert refused is None
+        assert "Nothing is blocked" in message and "the Program Lead" in message
+        PortfolioProfile.objects.filter(workspace=world["acme"]).update(work_gate="enforce")
+        boss = w.make_admin(w.person("pat"))
+        killed = client_for(api_client, boss).post(DECISIONS, {"program": pid, "kind": "kill"}, format="json")
+        assert killed.json()["message"].endswith("New work in its projects can't start or join a cycle.")
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+class TestDecisionsListPrivacy:
+    def test_ids_of_other_workspaces_are_for_pmo_admins_only(self, api_client, world):
+        boss = w.make_admin(w.person("morgan"))
+        holdings = w.space(boss, "acme-holdings", "Acme Holdings", owner=boss)
+        nudge = Nudge.objects.create(
+            user=boss,
+            key=f"duplicates:{world['acme'].id}",
+            kind="duplicates",
+            title="Same client?",
+            message="These look alike.",
+            actions=[{"id": "merge_into", "label": "Fold", "value": str(holdings.id)}, {"id": "not_duplicates"}],
+            workspace=world["acme"],
+        )
+        guide._act_not_duplicates(nudge, boss, None)
+
+        for url in (DECISIONS, HIERARCHY):
+            text = client_for(api_client, world["casey"]).get(url).content.decode()
+            assert str(holdings.id) not in text and "Acme Holdings" not in text and "acme-holdings" not in text
+        mine = client_for(api_client, world["casey"]).get(DECISIONS).json()["results"]
+        assert mine[0]["note"].startswith("A PMO admin checked") and "distinct_from" not in mine[0]["changes"]
+
+        admin = client_for(api_client, boss).get(DECISIONS, {"workspace": "acme"}).json()["results"]
+        assert admin[0]["changes"]["distinct_from"] == [[], [str(holdings.id)]]
+
+    def test_a_private_projects_decisions_stay_with_its_members(self, api_client, world):
+        payroll = w.project(world["acme"], "Payroll", "PAY", lead=world["alex"])
+        Project.objects.filter(pk=payroll.pk).update(network=0)
+        alex = client_for(api_client, world["alex"])
+        day = (timezone.localdate() + 45 * DAY).isoformat()
+        assert (
+            alex.post(
+                DECISIONS, {"project": str(payroll.id), "kind": "retarget", "target_date": day}, format="json"
+            ).status_code
+            == 201
+        )
+
+        casey = client_for(api_client, world["casey"])
+        assert casey.get(DECISIONS).json()["results"] == []
+        assert "Payroll" not in casey.get(HIERARCHY).content.decode()
+        refused = casey.post(DECISIONS, {"project": str(payroll.id), "kind": "reviewed"}, format="json")
+        assert refused.status_code == 404
+        listed = client_for(api_client, world["alex"]).get(DECISIONS).json()["results"]
+        assert [d["kind"] for d in listed] == ["retarget"]
+
+    def test_a_workspace_guest_sees_no_rollup(self, api_client, world):
+        guest = w.person("gina")
+        w.join(world["acme"], guest, role=5)
+        response = client_for(api_client, guest).get(HIERARCHY)
+        assert response.status_code == 200
+        text = response.content.decode()
+        assert "Booking" not in text and "All engines live" not in text
+        assert response.json()["portfolios"] == []
+        assert client_for(api_client, guest).get(HIERARCHY, {"workspace": "acme"}).status_code == 404

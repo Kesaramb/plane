@@ -50,7 +50,8 @@ class PortfolioKind(models.TextChoices):
     # One person's scratchpad and drafts. Never shared deliverables (audit §2).
     PERSONAL = "personal", "Personal"
     # Unsorted incoming work, e.g. "Ad-Hoc Work": items here must be attached to a
-    # portfolio or approved as ops before they enter a cycle (audit §5).
+    # portfolio or approved as ops before they become active work (audit §5). Approved ops
+    # are logged under a project of this workspace classified as an Ops Desk (rules.py).
     INTAKE = "intake", "Intake"
     # Starter boilerplate, tests and empty shells: excluded from every rollup.
     TEMPLATE = "template", "Template or empty"
@@ -59,7 +60,9 @@ class PortfolioKind(models.TextChoices):
 class PortfolioStatus(models.TextChoices):
     # The Portfolio Review's decisions are start, pause, reallocate or kill (audit §5).
     # Reallocation moves people between portfolios: it is recorded as a Decision, not a state.
-    # Anything but active stops new work entering cycles there (the entry gate says why).
+    # Anything but active means new work there doesn't belong. What follows depends on the
+    # workspace's gate mode: "enforce" refuses to start it or add it to a cycle (and says why),
+    # "guide" asks the Portfolio owner about it, "off" changes nothing (plane/pmo/decisions.py).
     ACTIVE = "active", "Active"
     PAUSED = "paused", "Paused"
     KILLED = "killed", "Killed"
@@ -71,11 +74,13 @@ class PortfolioStatus(models.TextChoices):
 class WorkGateMode(models.TextChoices):
     # How the "No Orphan Work" entry gate behaves in a workspace (plane/pmo/gate.py).
     #
-    # Nobody should have to remember the rules. In "guide" — the default — the PMO fills the
-    # gaps it safely can at the moment someone acts (whoever starts an unowned item owns it;
-    # an undated item put in a cycle is due when the cycle ends) and asks for the rest in a
-    # nudge on the page they are already on. "enforce" adds a hard refusal for what could
-    # not be filled, and is meant to be switched on per workspace once guiding has worked.
+    # Nobody should have to remember the rules. In "guide" the PMO fills the gaps it safely
+    # can at the moment someone acts (whoever starts an unowned item owns it; an undated item
+    # put in a cycle is due when the cycle ends) and asks for the rest in a nudge on the page
+    # they are already on. "enforce" adds a hard refusal for what could not be filled, and is
+    # meant to be switched on per workspace once guiding has worked. "inherit" follows the
+    # instance default (settings PMO_WORK_GATE), which is "off": deploying changes nothing
+    # until a workspace opts in.
     INHERIT = "inherit", "Instance default"
     OFF = "off", "Off"
     GUIDE = "guide", "Guide"
@@ -261,8 +266,8 @@ class Decision(BaseModel):
 
     A status field says where things stand; it can't say who moved it or why, and a weekly
     review that leaves no trace can't be checked next week. Each decision also applies its
-    effect (a paused portfolio's gate stops new cycle work, a done program needs its anchor
-    done), so recording the decision is the same act as making it.
+    effect (a portfolio's or program's status, which the entry gate reads; a done program needs
+    its anchor done), so recording the decision is the same act as making it.
     """
 
     workspace = models.ForeignKey("db.Workspace", on_delete=models.CASCADE, related_name="pmo_decisions")

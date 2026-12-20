@@ -33,10 +33,12 @@ from django.utils import timezone
 
 from plane.db.models import (
     Cycle,
+    CycleIssue,
     Decision,
     DecisionKind,
     Issue,
     IssueAssignee,
+    IssueComment,
     Notification,
     Nudge,
     NudgeLevel,
@@ -56,7 +58,7 @@ from plane.db.models import (
 )
 from plane.license.models import InstanceAdmin
 
-from . import gate, rules
+from . import gate, routing, rules
 
 log = logging.getLogger("plane.api")
 
@@ -70,6 +72,10 @@ REFUSAL_TTL = datetime.timedelta(minutes=30)
 LIST_LIMIT = 20
 # Up to this many items entering a cycle at once each get their own nudge; more get a summary.
 BATCH_DETAIL = 3
+# Plane's workspace roles (WorkspaceMember.role): who sees which projects (see can_see).
+GUEST_ROLE, MEMBER_ROLE, ADMIN_ROLE = 5, 15, 20
+PUBLIC_PROJECT = 2  # Project.network: any workspace member may see it; 0 is members only
+_UNSET = object()
 
 _acting = contextvars.ContextVar("pmo_acting", default=None)
 
@@ -123,8 +129,10 @@ def is_instance_admin(user_id):
 def can_manage_project(user_id, project):
     if not user_id:
         return False
+    # Fork addition: a lead removed from the workspace keeps the project_lead field until someone
+    # changes it, but not the right to change the project
     return (
-        project.project_lead_id == user_id
+        (project.project_lead_id == user_id and in_workspace(user_id, project.workspace_id))
         or is_instance_admin(user_id)
         or ProjectMember.objects.filter(project=project, member_id=user_id, is_active=True, role=20).exists()
         or WorkspaceMember.objects.filter(
@@ -136,9 +144,83 @@ def can_manage_project(user_id, project):
 def can_manage_workspace(user_id, workspace_id):
     if not user_id:
         return False
-    return is_instance_admin(user_id) or WorkspaceMember.objects.filter(
-        workspace_id=workspace_id, member_id=user_id, is_active=True, role=20
-    ).exists()
+    return (
+        is_instance_admin(user_id)
+        or WorkspaceMember.objects.filter(
+            workspace_id=workspace_id, member_id=user_id, is_active=True, role=20
+        ).exists()
+    )
+
+
+# Fork addition: a card shows live titles, names and dates, and its buttons change real things.
+# Someone removed from a workspace or project keeps their account and session, so every card is
+# checked against what they may see *now*, the same way Plane decides it, before it is re-worded
+# from live data or a button acts.
+def in_workspace(user_id, workspace_id):
+    """An instance (PMO) admin, or still an active member of the workspace."""
+    if not user_id or not workspace_id:
+        return False
+    return (
+        is_instance_admin(user_id)
+        or WorkspaceMember.objects.filter(workspace_id=workspace_id, member_id=user_id, is_active=True).exists()
+    )
+
+
+def can_see(user_id, workspace_id, project_id=None, cache=None):
+    """Whether the person may see this workspace, or this project's work, right now.
+
+    As in Plane's own project list: a workspace admin sees every project, a member sees the public
+    ones and those they belong to, a guest only those they belong to. Instance (PMO) admins see
+    everything, as they do in the rollup. `cache` (a dict) saves repeating the lookup in one poll.
+    """
+    if not user_id or not workspace_id:
+        return False
+    key = (str(user_id), str(workspace_id), str(project_id) if project_id else None)
+    if cache is not None and key in cache:
+        return cache[key]
+    if is_instance_admin(user_id):
+        seen = True
+    else:
+        role = (
+            WorkspaceMember.objects.filter(workspace_id=workspace_id, member_id=user_id, is_active=True)
+            .values_list("role", flat=True)
+            .first()
+        )
+        if role is None:
+            seen = False
+        elif project_id is None or role >= ADMIN_ROLE:
+            seen = True
+        elif ProjectMember.objects.filter(project_id=project_id, member_id=user_id, is_active=True).exists():
+            seen = True
+        else:
+            seen = role >= MEMBER_ROLE and Project.objects.filter(id=project_id, network=PUBLIC_PROJECT).exists()
+    if cache is not None:
+        cache[key] = seen
+    return seen
+
+
+def can_see_nudge(nudge, cache=None):
+    """Whether the nudge's person may still see what it is about. A program card is about the
+    program's workspace (it also names the lead project only as a link); an item or project card
+    about that project; anything else about its workspace. A card tied to nothing is always fine."""
+    workspace_id, project_id = nudge.workspace_id, nudge.project_id
+    if nudge.program_id:
+        project_id = None
+        if not workspace_id:
+            workspace_id = Program.objects.filter(id=nudge.program_id).values_list("workspace_id", flat=True).first()
+    if not workspace_id and project_id:
+        workspace_id = Project.objects.filter(id=project_id).values_list("workspace_id", flat=True).first()
+    if not workspace_id:
+        return not (nudge.issue_id or nudge.project_id or nudge.program_id or nudge.workspace_id)
+    return can_see(nudge.user_id, workspace_id, project_id, cache)
+
+
+def _no_access_message(nudge):
+    if nudge.issue_id:
+        return "You need to be a member of this project to change its work."
+    if nudge.project_id and not nudge.program_id:
+        return "You need to be a member of this project to change it."
+    return "You're no longer a member of this workspace, so this is closed."
 
 
 # ---------------------------------------------------------------------------------------
@@ -168,10 +250,17 @@ def display(user_id):
 
 
 def cycle_last_day(cycle):
-    """The cycle's end as a calendar date where the project keeps time."""
+    """The cycle's end as a calendar date where the project keeps time.
+
+    Fork addition: read in the project's own timezone, exactly as Plane wrote it. Plane stores a
+    cycle's end as 23:59 on its last day in the project's timezone (convert_to_utc) and never sets
+    Cycle.timezone (it stays "UTC"), so reading it in any other zone gives the wrong day: a New York
+    cycle ending on the 29th would read as the 30th. The PMO's calendar (PMO_TIME_ZONE) decides
+    "today", not how a stored date reads back; hierarchy.py reads cycle dates the same way.
+    """
     if not cycle or not cycle.end_date:
         return None
-    zone = getattr(cycle, "timezone", None) or getattr(cycle.project, "timezone", None) or "UTC"
+    zone = getattr(cycle.project, "timezone", None) or "UTC"
     try:
         tz = ZoneInfo(zone)
     except Exception:  # an unknown zone name must not cost the nudge
@@ -195,27 +284,57 @@ def is_committed(issue):
     return group == rules.STARTED or committed_cycle(issue) is not None
 
 
-def _today():
-    return timezone.localdate()
+def today_for(project=None):
+    """Today's date where the project's team works.
+
+    Fork addition: not the server's date. The server runs on UTC, so early in the morning east of
+    UTC its date is still yesterday, and a "Due today" button would make the item overdue at once.
+    A project's own timezone wins; Plane's default "UTC" means nobody set one, so the PMO's calendar
+    (settings.PMO_TIME_ZONE) decides (rules.zone_name).
+    """
+    zone = getattr(project, "timezone", None) if project is not None else None
+    return rules.local_today(rules.zone_name(zone, getattr(settings, "PMO_TIME_ZONE", "UTC")))
 
 
-def _activity(issue, actor_id, requested, current):
-    """Record a change in the item's history through Plane's own pipeline."""
+def _activity(issue, actor_id, requested, current, kind="issue.activity.updated"):
+    """Record a change in the item's history through Plane's own pipeline. kind is the pipeline's
+    activity type: a field change by default, "comment.activity.created" for a comment."""
     from plane.bgtasks.issue_activities_task import issue_activity
 
     try:
         issue_activity.delay(
-            type="issue.activity.updated",
+            type=kind,
             requested_data=json.dumps(requested),
             actor_id=str(actor_id) if actor_id else None,
             issue_id=str(issue.id),
             project_id=str(issue.project_id),
-            current_instance=json.dumps(current),
+            current_instance=json.dumps(current) if current is not None else None,
             epoch=int(timezone.now().timestamp()),
             notification=False,
         )
     except Exception:  # history is worth having, not worth failing the change for
         log.exception("pmo guide: could not record activity for %s", issue.id)
+
+
+def _comment(issue, user_id, text):
+    """Add a short comment from the person to the item, recorded in its history like one they typed.
+    Used for an answer that changes no field ("Still on it"), so the team sees it was given."""
+    comment = IssueComment(
+        issue=issue,
+        project_id=issue.project_id,
+        workspace_id=issue.workspace_id,
+        actor_id=user_id,
+        comment_html=f"<p>{_escape(text)}</p>",
+    )
+    comment.save(created_by_id=user_id)
+    _activity(
+        issue,
+        user_id,
+        {"id": str(comment.id), "comment_html": comment.comment_html},
+        None,
+        kind="comment.activity.created",
+    )
+    return comment
 
 
 def _assign(issue, user_id, actor_id):
@@ -242,6 +361,30 @@ def safely(fn, *args, **kwargs):
         return None
 
 
+# Fork addition: Plane's onboarding seed is left alone. Every new workspace gets a starter project,
+# two cycles and a handful of "1. Create Projects 🎯" items from a background task, with no one
+# acting. Dating them would leave every new workspace with overdue boilerplate a few weeks later.
+# signals.py doesn't queue these moments at all; this is the same rule again where they run.
+def _bot_ids(user_ids):
+    ids = [uid for uid in user_ids if uid]
+    return set(User.objects.filter(id__in=ids, is_bot=True).values_list("id", flat=True)) if ids else set()
+
+
+def _starter_project(project_id):
+    counts = Issue.issue_objects.filter(project_id=project_id).aggregate(
+        total=Count("id"), seeds=Count("id", filter=Q(name__in=sorted(rules.SEED_ISSUE_TITLES)))
+    )
+    return rules.is_starter_project(counts["total"] or 0, counts["seeds"] or 0)
+
+
+def _is_seed(issue, actor_id, bots=None):
+    """Put in place by a bot with nobody acting, or one of Plane's starter items still sitting in a
+    project that holds nothing else."""
+    if not actor_id and issue.created_by_id in (bots if bots is not None else _bot_ids([issue.created_by_id])):
+        return True
+    return rules.is_seed_title(issue.name) and _starter_project(issue.project_id)
+
+
 # ---------------------------------------------------------------------------------------
 # raising nudges
 # ---------------------------------------------------------------------------------------
@@ -264,6 +407,8 @@ def raise_nudge(
 
     A nudge dismissed within SNOOZE is left alone: the person said "not now", and asking again
     the same hour would teach them to ignore the PMO. The steward asks again once it lapses.
+    An open nudge whose wording, buttons and links are already what they would be is not written
+    again: re-checks run on every poll, and most find nothing changed.
     """
     if not user_id:
         return None
@@ -282,74 +427,118 @@ def raise_nudge(
         "issue_id": issue_id,
         "program_id": program_id,
     }
-    existing = Nudge.objects.filter(user_id=user_id, key=key, resolved_at__isnull=True, dismissed_at__isnull=True).first()
+    existing = Nudge.objects.filter(
+        user_id=user_id, key=key, resolved_at__isnull=True, dismissed_at__isnull=True
+    ).first()
     if existing:
-        for name, value in fields.items():
-            setattr(existing, name, value)
-        existing.save(update_fields=[*fields.keys(), "updated_at"])
+        changed = [name for name, value in fields.items() if not _same(getattr(existing, name), value)]
+        if changed:
+            for name in changed:
+                setattr(existing, name, fields[name])
+            existing.save(update_fields=[*changed, "updated_at"])
         return existing
     try:
         with transaction.atomic():
             return Nudge.objects.create(user_id=user_id, key=key, **fields)
     except IntegrityError:  # raised twice at once: the other one won, which is the same nudge
-        return Nudge.objects.filter(user_id=user_id, key=key, resolved_at__isnull=True, dismissed_at__isnull=True).first()
+        return Nudge.objects.filter(
+            user_id=user_id, key=key, resolved_at__isnull=True, dismissed_at__isnull=True
+        ).first()
 
 
-def _gate_actions(issue, verdict, receiver_id, cycle=None):
+def _same(stored, wanted):
+    """A stored field equals what would be written (ids compare as text: callers pass either)."""
+    if isinstance(stored, (list, dict)) or isinstance(wanted, (list, dict)):
+        return stored == wanted
+    if stored is None or wanted is None:
+        return stored is None and wanted is None
+    return str(stored) == str(wanted)
+
+
+def _gate_actions(issue, shown, assignee_ids, receiver_id, cycle=None):
     actions = []
-    violations = verdict["violations"]
-    if rules.NO_ASSIGNEE in violations and gate.is_member(receiver_id, issue.project_id):
+    if rules.NO_ASSIGNEE in shown and gate.is_member(receiver_id, issue.project_id):
         actions.append({"id": "assign_me", "label": "Assign to me"})
-    if rules.MANY_ASSIGNEES in violations:
-        for uid in verdict["assignee_ids"][:4]:
+    if rules.MANY_ASSIGNEES in shown:
+        for uid in assignee_ids[:4]:
             actions.append({"id": "keep_only", "label": f"Only {display(uid)}", "value": str(uid)})
-    if rules.NO_DUE_DATE in violations:
-        cycle = cycle or committed_cycle(issue)
-        for label, day in rules.due_choices(_today(), cycle_last_day(cycle)):
-            actions.append({"id": "set_due", "label": label, "value": day.isoformat()})
+    if rules.NO_DUE_DATE in shown:
+        # Fork addition: never a date before the item starts (the button would only be refused)
+        for label, day in rules.due_choices(today_for(issue.project), cycle_last_day(cycle)):
+            if not issue.start_date or day >= issue.start_date:
+                actions.append({"id": "set_due", "label": label, "value": day.isoformat()})
     actions.append({"id": "open", "label": "Open", "url": issue_url(issue)})
     return actions
 
 
-def raise_gate_nudge(issue, ctx=None, receiver_id=None, cycle=None, respect_snooze=True):
+def placement_receiver(workspace_id, project_id, codes, cache=None):
+    """Who is asked about a gap in where the work sits (routing.placement_decider), provided they
+    can see the work: a card names the item. Otherwise a workspace admin, who sees every project."""
+    decider = routing.placement_decider(workspace_id, project_id, codes)
+    if decider and not can_see(decider, workspace_id, project_id, cache):
+        decider = routing.workspace_admin(workspace_id)
+    return decider
+
+
+def placement_advice(codes, ctx):
+    """What settles a placement gap, said to the person who can settle it."""
+    advice = ""
+    if rules.NOT_IN_PORTFOLIO in codes:
+        advice += " Shared work belongs in its client's Portfolio workspace."
+        if ctx.get("kind") == PortfolioKind.INTAKE:
+            advice += " If it's approved ops work, mark its project as an Ops Desk."
+    if rules.NOT_ACTIVE in codes:
+        advice += " A paused or closed portfolio or program takes no new active work until it's resumed."
+    return advice
+
+
+def raise_gate_nudge(issue, ctx=None, receiver_id=None, cycle=_UNSET, respect_snooze=True, verdict=None, route=True):
     """Ask for whatever the item still lacks to count as active work. Returns the nudge or None.
 
-    It goes to the person acting when there is one (they are looking at the item right now),
-    else to its one owner, else to the project lead: whoever is best placed to settle it.
+    Owner and due-date gaps go to the person acting when there is one (they are looking at the item
+    right now), else to its one owner, else to the project lead: whoever is best placed to settle it.
+
+    Fork addition: gaps in where the work sits (a paused Portfolio, the intake workspace) are not the
+    worker's to fix. When those are all that is left, the card goes to whoever can settle them
+    (placement_receiver), never to the worker; when the item also lacks an owner or a date, the
+    worker's card is about those only. route=False keeps receiver_id as given (a re-check that has
+    already worked out who the card belongs to).
     """
     ctx = ctx or gate.item_context(issue)
     if ctx["mode"] == "off":
         return None
-    verdict = gate.evaluate(issue, ctx)
-    if not verdict["violations"]:
+    if cycle is _UNSET:
+        cycle = committed_cycle(issue)
+    verdict = verdict or gate.evaluate(issue, ctx, action=rules.CYCLE if cycle else rules.START)
+    violations = verdict["violations"]
+    if not violations:
         return None
-    if receiver_id is None:
-        if len(verdict["assignee_ids"]) == 1:
-            receiver_id = verdict["assignee_ids"][0]
-        else:
-            receiver_id = issue.project.project_lead_id
-    cycle = cycle or committed_cycle(issue)
+    count = len(verdict["assignee_ids"])
+    if routing.placement_only(violations):
+        shown = list(violations)
+        if route:
+            receiver_id = placement_receiver(issue.workspace_id, issue.project_id, violations)
+    else:
+        shown = [v for v in violations if v in rules.OWNERSHIP]
+        if receiver_id is None:
+            receiver_id = verdict["assignee_ids"][0] if count == 1 else issue.project.project_lead_id
+    if not receiver_id:
+        return None
     if issue.state and issue.state.group == rules.STARTED:
         where = "It's in progress"
     elif cycle:
         where = f"It's in {cycle.name}"
     else:
         where = "It's active work"
-    reasons = rules.join_words(
-        [rules.describe(v, len(verdict["assignee_ids"]), ctx) for v in verdict["violations"]]
-    )
-    message = f"{where}, but it can't count yet: {reasons}."
-    if rules.NOT_IN_PORTFOLIO in verdict["violations"]:
-        message += " Shared work belongs in its client's Portfolio workspace."
-    if rules.NOT_ACTIVE in verdict["violations"]:
-        message += " A paused or closed portfolio or program takes no new active work until it's resumed."
+    reasons = rules.join_words([rules.describe(v, count, ctx) for v in shown])
+    message = f"{where}, but it can't count yet: {reasons}." + placement_advice(shown, ctx)
     return raise_nudge(
         receiver_id,
         f"gate:{issue.id}",
         "gate",
         f"{gate.ref(issue)} · {issue.name}",
         message,
-        _gate_actions(issue, verdict, receiver_id, cycle),
+        _gate_actions(issue, shown, verdict["assignee_ids"], receiver_id, cycle),
         url=issue_url(issue),
         workspace_id=issue.workspace_id,
         project_id=issue.project_id,
@@ -398,7 +587,7 @@ def route_classification(project, actor_id):
 
 def on_item_started(issue_id, actor_id, via_api):
     issue = Issue.issue_objects.filter(id=issue_id).select_related("project", "workspace", "state").first()
-    if not issue or not issue.state or issue.state.group != rules.STARTED:
+    if not issue or not issue.state or issue.state.group != rules.STARTED or _is_seed(issue, actor_id):
         return
     ctx = gate.item_context(issue)
     if ctx["mode"] == "off":
@@ -448,19 +637,37 @@ def on_item_edited(issue_id, actor_id, before):
         raise_gate_nudge(issue, ctx, receiver_id=actor_id or None, respect_snooze=False)
 
 
+def _in_cycle(cycle, issue_ids):
+    """The open items among issue_ids that really are in this cycle, and in its project.
+
+    Fork addition: Plane's cycle-add endpoints don't check that the items belong to the project in
+    the URL, so an id from another workspace could reach here. The guide must never date someone
+    else's item, nor put its title on a card (the views also refuse such ids now; this holds even
+    if a door is missed)."""
+    return (
+        Issue.issue_objects.filter(id__in=issue_ids, project_id=cycle.project_id, state__group__in=rules.OPEN_GROUPS)
+        .filter(id__in=CycleIssue.objects.filter(cycle_id=cycle.id).values("issue_id"))
+        .select_related("project", "workspace", "state")
+    )
+
+
 def on_items_entered_cycle(issue_ids, cycle_id, actor_id, via_api):
     cycle = Cycle.objects.filter(id=cycle_id).select_related("project", "workspace").first()
     if not cycle or not gate.is_live_cycle(cycle):
         return
+    if not actor_id and cycle.created_by_id in _bot_ids([cycle.created_by_id]):
+        return  # Plane's onboarding seed (see _is_seed)
     ctx = gate.place_context(cycle.workspace_id, cycle.project_id)
     if ctx["mode"] == "off":
+        return
+    items = list(_in_cycle(cycle, issue_ids))
+    bots = _bot_ids({issue.created_by_id for issue in items}) if not actor_id else set()
+    items = [issue for issue in items if not _is_seed(issue, actor_id, bots)]
+    if not items:
         return
     route_classification(cycle.project, actor_id)
     last_day = cycle_last_day(cycle)
     dated = []
-    items = Issue.issue_objects.filter(id__in=issue_ids, state__group__in=rules.OPEN_GROUPS).select_related(
-        "project", "workspace", "state"
-    )
     failing = []
     for issue in items:
         if (
@@ -474,13 +681,27 @@ def on_items_entered_cycle(issue_ids, cycle_id, actor_id, via_api):
         verdict = gate.evaluate(issue, ctx, action=rules.CYCLE)
         if verdict["violations"]:
             failing.append((issue, verdict))
-    if len(failing) <= BATCH_DETAIL:
-        for issue, _ in failing:
-            raise_gate_nudge(issue, ctx, receiver_id=actor_id, cycle=cycle)
-    else:
-        # A whole batch (planning a sprint, rolling one over): one summary, not a wall of cards.
-        # Each item's own owner still hears from the steward if it stays unsettled.
-        raise_cycle_gaps(cycle, ctx, failing, actor_id or cycle.owned_by_id)
+    # Fork addition: owner and due-date gaps go to whoever planned the batch; an item that only can't
+    # count because of where it sits goes to whoever can settle that (raise_gate_nudge says why).
+    asks, deciders = {}, {}
+    for issue, verdict in failing:
+        codes = verdict["violations"]
+        if routing.placement_only(codes):
+            key = frozenset(codes)
+            if key not in deciders:
+                deciders[key] = placement_receiver(cycle.workspace_id, cycle.project_id, codes)
+            receiver, about = deciders[key], "place"
+        else:
+            receiver, about = actor_id, "owner"
+        asks.setdefault((receiver, about), []).append((issue, verdict))
+    for (receiver, about), batch in asks.items():
+        if len(batch) <= BATCH_DETAIL:
+            for issue, verdict in batch:
+                raise_gate_nudge(issue, ctx, receiver_id=receiver, cycle=cycle, verdict=verdict, route=False)
+        else:
+            # A whole batch (planning a sprint, rolling one over): one summary, not a wall of cards.
+            # Each item's own owner still hears from the steward if it stays unsettled.
+            raise_cycle_gaps(cycle, ctx, batch, receiver or cycle.owned_by_id, about)
     if dated and actor_id:
         shown = ", ".join(dated[:6]) + (" …" if len(dated) > 6 else "")
         raise_nudge(
@@ -498,65 +719,121 @@ def on_items_entered_cycle(issue_ids, cycle_id, actor_id, via_api):
         )
 
 
-def raise_cycle_gaps(cycle, ctx, failing, receiver_id):
+def raise_cycle_gaps(cycle, ctx, failing, receiver_id, about="owner"):
+    """One card for a batch of items put in a cycle at once, instead of a wall of cards.
+
+    about="owner": the owner and due-date gaps, for whoever planned the batch. about="place": where
+    the work sits, for whoever can settle that (placement_receiver); a separate card, so the same
+    person can hold both. Fork addition: the batch's item ids are kept on the card's Open button, so
+    the card settles when those items do (_resolve_cycle_gaps), not when the whole cycle does.
+    """
     if not receiver_id:
         return None
-    parts = []
-    for issue, verdict in failing[:8]:
-        reasons = rules.join_words(
-            [rules.describe(v, len(verdict["assignee_ids"]), ctx) for v in verdict["violations"]]
-        )
-        parts.append(f"{gate.ref(issue)}: {reasons}")
-    more = f" …and {len(failing) - 8} more." if len(failing) > 8 else ""
+    refs = [gate.ref(issue) for issue, _ in failing]
+    more = f" …and {len(failing) - 8} more" if len(failing) > 8 else ""
+    if about == "place":
+        codes = []
+        for _, verdict in failing:
+            codes += [v for v in verdict["violations"] if v in routing.PLACEMENT and v not in codes]
+        reasons = rules.join_words([rules.describe(v, 0, ctx) for v in codes])
+        message = f"{', '.join(refs[:8])}{more} can't count yet: {reasons}." + placement_advice(codes, ctx)
+        key = f"cycle_gaps:{cycle.id}:place"
+    else:
+        parts = []
+        for issue, verdict in failing[:8]:
+            count = len(verdict["assignee_ids"])
+            shown = [v for v in verdict["violations"] if v in rules.OWNERSHIP]
+            parts.append(f"{gate.ref(issue)}: {rules.join_words([rules.describe(v, count, ctx) for v in shown])}")
+        message = "Each needs exactly one owner and a due date. " + "; ".join(parts) + "." + (more and more + ".")
+        key = f"cycle_gaps:{cycle.id}"
     return raise_nudge(
         receiver_id,
-        f"cycle_gaps:{cycle.id}",
+        key,
         "cycle_gaps",
         f"{len(failing)} items in {cycle.name} can't count yet",
-        "Each needs exactly one owner and a due date. " + "; ".join(parts) + "." + more,
-        [{"id": "open", "label": "Open the cycle", "url": cycle_url(cycle)}],
+        message,
+        [
+            {
+                "id": "open",
+                "label": "Open the cycle",
+                "url": cycle_url(cycle),
+                "items": [str(issue.id) for issue, _ in failing],
+                "about": about,
+            }
+        ],
         url=cycle_url(cycle),
         workspace_id=cycle.workspace_id,
         project_id=cycle.project_id,
     )
 
 
-def cycle_gap_count(cycle):
-    """Open items in the cycle that lack one owner or a due date: one aggregate query, cheap
-    enough to re-check on every banner poll."""
-    items = Issue.issue_objects.filter(
-        issue_cycle__cycle_id=cycle.id,
-        issue_cycle__deleted_at__isnull=True,
-        state__group__in=rules.OPEN_GROUPS,
-    ).annotate(
+def cycle_card_items(nudge):
+    """(item ids, about) a batched cycle_gaps card was raised for (raise_cycle_gaps), or (None, None)
+    for a card from before the batch was kept on it."""
+    for action in nudge.actions or ():
+        if isinstance(action, dict) and action.get("id") == "open" and isinstance(action.get("items"), list):
+            return [str(i) for i in action["items"]], action.get("about") or "owner"
+    return None, None
+
+
+def _lacking_owner_or_date(items, project_id):
+    """Of these items, those without exactly one owner (an active member) or without a due date."""
+    return items.annotate(
         owners=Count(
             "issue_assignee",
             filter=Q(
                 issue_assignee__deleted_at__isnull=True,
-                issue_assignee__assignee_id__in=gate.active_member_ids(cycle.project_id),
+                issue_assignee__assignee_id__in=gate.active_member_ids(project_id),
             ),
             distinct=True,
         )
+    ).filter(Q(target_date__isnull=True) | ~Q(owners=1))
+
+
+def cycle_gap_count(cycle):
+    """Open items in the cycle that lack one owner or a due date: one aggregate query."""
+    items = Issue.issue_objects.filter(
+        issue_cycle__cycle_id=cycle.id,
+        issue_cycle__deleted_at__isnull=True,
+        state__group__in=rules.OPEN_GROUPS,
     )
-    return items.filter(Q(target_date__isnull=True) | ~Q(owners=1)).count()
+    return _lacking_owner_or_date(items, cycle.project_id).count()
 
 
+# Fork addition: the third answer. Catch-all buckets ("Invoices and Reports") are neither a finite
+# project nor an Ops Desk; without a way to say so, their leads were asked forever or filed them as
+# desks, which hid them from the archive suggestions (audit §2: admin folders are archived).
+FOLDER = "folder"
 KIND_ACTIONS = [
     {"id": "set_project_kind", "label": "Finite project", "value": ProjectKind.PROJECT},
     {"id": "set_project_kind", "label": "Ops Desk (recurring)", "value": ProjectKind.OPS},
+    {"id": "set_project_kind", "label": "An admin folder (archive it)", "value": FOLDER},
 ]
+
+
+def marked_folders(project_ids):
+    """Of these projects, the ones someone answered "An admin folder" for: a Decision kept on the
+    project (kind archive, changes {"folder": [None, True]}). The steward and the audit read it too."""
+    return set(
+        Decision.objects.filter(
+            kind=DecisionKind.ARCHIVE, project_id__in=list(project_ids), changes__has_key=FOLDER
+        ).values_list("project_id", flat=True)
+    )
 
 
 def raise_classify_project(project, user_id, respect_snooze=True):
     ctx = gate.place_context(project.workspace_id)
     if ctx["mode"] == "off" or ProjectProfile.objects.filter(project=project).exists():
         return None
+    if marked_folders([project.id]):
+        return None  # already answered: an admin folder, waiting to be archived
     message = (
         "A finite Project has an end date and a deliverable that says when it's done. An Ops Desk is "
         "recurring work that is never done, so it stays out of completion %."
     )
     if not ctx["in_portfolio"]:
-        message += f" Note: it's in {rules.WHERE.get(ctx['kind'], rules.WHERE[None])} — shared client work belongs in its Portfolio."
+        where = rules.WHERE.get(ctx["kind"], rules.WHERE[None])
+        message += f" Note: it's in {where} — shared client work belongs in its Portfolio."
     return raise_nudge(
         user_id,
         f"classify_project:{project.id}",
@@ -617,12 +894,41 @@ def raise_project_setup(project, user_id, respect_snooze=True):
         "project_setup",
         f"{project.name} needs {rules.join_words(gaps)}",
         f"Every {noun} has a single owner"
-        + (", a start and end date, and a concrete deliverable that says when it's done." if noun == "project" else "."),
+        + (
+            ", a start and end date, and a concrete deliverable that says when it's done." if noun == "project" else "."
+        ),
         actions,
         url=project_url(project),
         workspace_id=project.workspace_id,
         project_id=project.id,
         respect_snooze=respect_snooze,
+    )
+
+
+def open_item_count(project_id):
+    return Issue.issue_objects.filter(project_id=project_id, state__group__in=rules.OPEN_GROUPS).count()
+
+
+def raise_folder(project, open_count=None):
+    """Ask a workspace admin to empty and archive a project its lead called an admin folder. Only
+    an admin can archive a project in Plane, and Plane can't move items between projects for them,
+    so this is said once, plainly, with the project one click away."""
+    open_count = open_item_count(project.id) if open_count is None else open_count
+    receiver = routing.workspace_admin(project.workspace_id)
+    if not receiver or not open_count:
+        return None
+    items = f"{open_count} open item{'s' if open_count != 1 else ''}"
+    return raise_nudge(
+        receiver,
+        f"folder:{project.id}",
+        "folder",
+        f"{project.name} is an admin folder, not a project"[:255],
+        f"It still holds {items}. Move each one to the project it belongs to, or close it, then archive "
+        f"{project.name} so it leaves the PMO's lists.",
+        [{"id": "open", "label": "Open", "url": project_url(project)}],
+        url=project_url(project),
+        workspace_id=project.workspace_id,
+        project_id=project.id,
     )
 
 
@@ -643,8 +949,13 @@ WORKSPACE_KIND_ACTIONS = [
 ]
 
 
-def similar_portfolios(workspace):
-    """Existing portfolios this workspace's name clusters with (audit §2: duplicate portfolios)."""
+def similar_portfolios(workspace, viewer_id=None):
+    """Existing portfolios this workspace's name clusters with (audit §2: duplicate portfolios).
+
+    Fork addition: with viewer_id, only the ones that person can already see (an active member of
+    it, or an instance admin). Anyone can create a workspace, so naming every look-alike on the
+    instance would let them list other clients' names by guessing first words.
+    """
     portfolio_ids = list(
         PortfolioProfile.objects.filter(kind=PortfolioKind.PORTFOLIO, merged_into__isnull=True)
         .exclude(workspace_id=workspace.id)
@@ -652,10 +963,19 @@ def similar_portfolios(workspace):
     )
     others = list(Workspace.objects.filter(id__in=portfolio_ids).values_list("id", "name"))
     clusters = rules.duplicate_clusters([(workspace.id, workspace.name), *others])
+    similar = []
     for cluster in clusters:
         if workspace.id in cluster["ids"]:
-            return [(wid, name) for wid, name in zip(cluster["ids"], cluster["names"]) if wid != workspace.id]
-    return []
+            similar = [(wid, name) for wid, name in zip(cluster["ids"], cluster["names"]) if wid != workspace.id]
+            break
+    if viewer_id is None or not similar or is_instance_admin(viewer_id):
+        return similar
+    visible = set(
+        WorkspaceMember.objects.filter(
+            member_id=viewer_id, is_active=True, workspace_id__in=[wid for wid, _ in similar]
+        ).values_list("workspace_id", flat=True)
+    )
+    return [(wid, name) for wid, name in similar if wid in visible]
 
 
 def raise_classify_workspace(workspace, user_id, respect_snooze=True):
@@ -665,12 +985,15 @@ def raise_classify_workspace(workspace, user_id, respect_snooze=True):
         "One Portfolio per client, venture or core function — never one per person or per spelling. "
         "A personal workspace is for private drafts only, never shared deliverables."
     )
-    similar = similar_portfolios(workspace)
+    similar = similar_portfolios(workspace, viewer_id=user_id)
     if similar:
         message += (
             f" It looks like {rules.join_words([n for _, n in similar])} — if it's the same client, "
             "keep the work there; an admin can fold this one into it."
         )
+    else:
+        # said whether or not a look-alike exists that this person can't see, so it gives nothing away
+        message += " If the client already has a Portfolio, keep the work there; a PMO admin can fold this one into it."
     return raise_nudge(
         user_id,
         f"classify_workspace:{workspace.id}",
@@ -697,19 +1020,46 @@ def on_workspace_created(workspace_id, actor_id):
 # ---------------------------------------------------------------------------------------
 def _resolve_gate(nudge):
     issue = Issue.issue_objects.filter(id=nudge.issue_id).select_related("project", "workspace", "state").first()
-    if not issue or not is_committed(issue):
+    group = issue.state.group if issue and issue.state_id and issue.state else None
+    if group not in rules.OPEN_GROUPS:
         return True
+    cycle = committed_cycle(issue)
+    if group != rules.STARTED and cycle is None:
+        return True  # no longer active work
     ctx = gate.item_context(issue)
-    if ctx["mode"] == "off" or not gate.evaluate(issue, ctx)["violations"]:
+    if ctx["mode"] == "off":
+        return True
+    verdict = gate.evaluate(issue, ctx, action=rules.CYCLE if cycle else rules.START)
+    violations = verdict["violations"]
+    if not violations:
+        return True
+    if routing.placement_only(violations) and str(nudge.user_id) != str(
+        placement_receiver(issue.workspace_id, issue.project_id, violations)
+    ):
+        # Fork addition: what's left is where the work sits, which this person can't change; whoever
+        # can is asked instead (at the next moment someone acts, or by the steward tonight)
         return True
     # still a gap: refresh the wording and buttons, which may have changed since it was raised
-    raise_gate_nudge(issue, ctx, receiver_id=nudge.user_id, respect_snooze=False)
+    raise_gate_nudge(
+        issue, ctx, receiver_id=nudge.user_id, cycle=cycle, respect_snooze=False, verdict=verdict, route=False
+    )
     return False
 
 
 def _resolve_project_classified(nudge):
     project = Project.objects.filter(id=nudge.project_id, archived_at__isnull=True).first()
-    return project is None or ProjectProfile.objects.filter(project=project).exists()
+    if project is None or ProjectProfile.objects.filter(project=project).exists() or marked_folders([project.id]):
+        return True
+    if nudge.actions != KIND_ACTIONS:  # a card from before an answer was added: offer today's answers
+        Nudge.objects.filter(pk=nudge.pk).update(actions=KIND_ACTIONS)
+    return False
+
+
+def _resolve_folder(nudge):
+    """Settled once the project is archived or holds no open work, or if someone classified it as a
+    project or desk after all."""
+    project = Project.objects.filter(id=nudge.project_id, archived_at__isnull=True).first()
+    return project is None or ProjectProfile.objects.filter(project=project).exists() or not open_item_count(project.id)
 
 
 def _resolve_project_setup(nudge):
@@ -742,13 +1092,22 @@ def _steward_quiet(workspace_id):
 
 def _resolve_silent(nudge):
     issue = Issue.issue_objects.filter(id=nudge.issue_id).select_related("state").first()
-    return (
+    settled = (
         issue is None
         or not issue.state
         or issue.state.group != rules.STARTED
         or issue.updated_at > nudge.created_at
         or _steward_quiet(issue.workspace_id)
     )
+    if not settled and not any(isinstance(a, dict) and a.get("id") == "still_on_it" for a in nudge.actions or []):
+        # Fork addition: a card raised while its "Still on it" button only snoozed gets today's
+        # buttons on its next check, not only at the steward's next run, so the answer is kept.
+        from . import steward
+
+        wanted = steward.silent_actions(nudge.url)
+        Nudge.objects.filter(pk=nudge.pk).update(actions=wanted)
+        nudge.actions = wanted
+    return settled
 
 
 def _resolve_overdue(nudge):
@@ -758,7 +1117,7 @@ def _resolve_overdue(nudge):
         or not issue.state
         or issue.state.group not in rules.OPEN_GROUPS
         or not issue.target_date
-        or issue.target_date >= _today()
+        or issue.target_date >= today_for(issue.project)
         or _steward_quiet(issue.workspace_id)
     ):
         return True
@@ -866,13 +1225,32 @@ def _resolve_after(ttl):
 
 
 def _resolve_cycle_gaps(nudge):
-    cycle_id = nudge.key.split(":", 1)[1]
+    """Settled when none of the batch's items, still open in the cycle, has the kind of gap the card
+    is about: one owner and a due date ("owner"), or where the work sits ("place": the full gate is
+    asked again, and the card also settles if someone else now decides it)."""
+    cycle_id = nudge.key.split(":")[1]
     cycle = Cycle.objects.filter(id=cycle_id).first()
-    return cycle is None or not gate.is_live_cycle(cycle) or cycle_gap_count(cycle) == 0
+    if cycle is None or not gate.is_live_cycle(cycle):
+        return True
+    ids, about = cycle_card_items(nudge)
+    if ids is None:
+        return cycle_gap_count(cycle) == 0
+    ctx = gate.place_context(cycle.workspace_id, cycle.project_id)
+    if ctx["mode"] == "off":
+        return True
+    items = _in_cycle(cycle, ids)
+    if about != "place":
+        return not _lacking_owner_or_date(items, cycle.project_id).exists()
+    for issue in items:
+        codes = [v for v in gate.evaluate(issue, ctx, action=rules.CYCLE)["violations"] if v in routing.PLACEMENT]
+        if codes:
+            return str(nudge.user_id) != str(placement_receiver(cycle.workspace_id, cycle.project_id, codes))
+    return True
 
 
 RESOLVERS = {
     "cycle_gaps": _resolve_cycle_gaps,
+    "folder": _resolve_folder,
     "gate": _resolve_gate,
     "autofix": _resolve_after(INFO_TTL),
     "refused": _resolve_after(REFUSAL_TTL),
@@ -888,23 +1266,57 @@ RESOLVERS = {
 }
 
 
-def refresh(nudge):
-    """Resolve the nudge if its gap is gone. Returns True when it is resolved."""
-    resolver = RESOLVERS.get(nudge.kind, _resolve_after(INFO_TTL))
+def _extra():
+    """Card kinds and buttons that live with the steward (plane/pmo/steward_actions.py), so the
+    nightly passes can add a card type without touching this module. Returns (resolvers, actions)."""
+    from . import steward_actions
+
+    return steward_actions.RESOLVERS, steward_actions.ACTIONS
+
+
+def _resolver_for(kind):
+    return RESOLVERS.get(kind) or _extra()[0].get(kind) or _resolve_after(INFO_TTL)
+
+
+def _action_for(action_id):
+    return ACTIONS.get(action_id) or _extra()[1].get(action_id)
+
+
+def _close(nudge):
+    now = timezone.now()
+    Nudge.objects.filter(pk=nudge.pk).update(resolved_at=now)
+    nudge.resolved_at = now
+
+
+def refresh(nudge, access=None):
+    """Resolve the nudge if its gap is gone. Returns True when it is resolved.
+
+    Fork addition: first, a card whose person can no longer see what it is about (removed from the
+    workspace or the project) is closed as it stands, never re-worded from live data: the resolvers
+    rewrite titles, names and buttons, and those must not reach someone who left. `access` is a
+    can_see cache shared across one poll.
+    """
+    if safely(can_see_nudge, nudge, access) is False:
+        _close(nudge)
+        return True
+    resolver = _resolver_for(nudge.kind)
     if safely(resolver, nudge):
-        Nudge.objects.filter(pk=nudge.pk).update(resolved_at=timezone.now())
-        nudge.resolved_at = timezone.now()
+        _close(nudge)
         return True
     return False
 
 
 # The banner polls the list every ~30 seconds from every open tab, and checking one gate nudge
-# against live data costs a dozen queries. So on that path (throttle=True) a nudge is re-checked at
-# most once a minute — or straight away when the item or project it is about has changed since it
-# was last checked, so a gap fixed in Plane's own UI still leaves the cards on the next poll. A
-# nudge's updated_at is when it was last checked (raise_nudge also bumps it when it rewrites the
-# wording).
-RECHECK_AFTER = datetime.timedelta(seconds=60)
+# against live data costs about ten queries. So on that path (throttle=True) a nudge is re-checked
+# only when the item or project it is about has changed since it was last checked — which is how a
+# gap fixed in Plane's own UI leaves the cards on the next poll: Plane bumps an item's updated_at on
+# every edit, assignees and dates included — or, for anything fixed elsewhere (a profile set on the
+# dashboard, a portfolio resumed), once RECHECK_AFTER has passed. A nudge's updated_at is when it was
+# last checked; raise_nudge only rewrites a nudge whose wording or buttons changed.
+#
+# Fork addition: RECHECK_AFTER was a minute, which re-ran every open card's resolver every minute for
+# as long as its tab was open: with the 20-card ceiling that is ~130 queries a poll per person.
+RECHECK_AFTER = datetime.timedelta(minutes=15)
 # At most this many re-checks in one poll, least recently checked first; the rest wait their turn,
 # so someone with a long list of open nudges never gets one slow request.
 RECHECK_BATCH = 10
@@ -925,8 +1337,9 @@ def open_nudges(user, workspace_slug=None, kinds=None, throttle=False):
     Returns (shown, total_open): at most LIST_LIMIT nudges, the ones that need a decision first,
     newest first within each level. workspace_slug narrows to one workspace; kinds to some kinds.
     Every open nudge is checked first, unless throttle=True (the banner's poll): then only the ones
-    due a check, at most RECHECK_BATCH of them, and the steady state is two or three queries
-    whatever the number of open nudges.
+    due a check (see RECHECK_AFTER), at most RECHECK_BATCH of them. A poll with nothing due — almost
+    every poll — costs two queries, three when the list is full, whatever the number of open nudges;
+    each re-check adds about ten.
     """
     from django.db.models import Case, F, IntegerField, When
 
@@ -939,7 +1352,8 @@ def open_nudges(user, workspace_slug=None, kinds=None, throttle=False):
         ).order_by("updated_at")[:RECHECK_BATCH]
     else:
         due = rows.order_by("updated_at")
-    still_open = [nudge.pk for nudge in due if not refresh(nudge)]
+    access = {}
+    still_open = [nudge.pk for nudge in due if not refresh(nudge, access)]
     if still_open:
         Nudge.objects.filter(pk__in=still_open).update(updated_at=timezone.now())
     ranked = rows.annotate(
@@ -950,14 +1364,22 @@ def open_nudges(user, workspace_slug=None, kinds=None, throttle=False):
     return shown, total
 
 
+# What a card's buttons carry for the server only (raise_cycle_gaps keeps its batch here).
+_SERVER_ONLY = ("items", "about")
+
+
 def serialize(nudge):
+    actions = [
+        {k: v for k, v in a.items() if k not in _SERVER_ONLY} if isinstance(a, dict) else a
+        for a in (nudge.actions or [])
+    ]
     return {
         "id": str(nudge.id),
         "kind": nudge.kind,
         "level": nudge.level,
         "title": nudge.title,
         "message": nudge.message,
-        "actions": nudge.actions,
+        "actions": actions,
         "url": nudge.url,
         "created_at": nudge.created_at.isoformat(),
         "seen": nudge.seen_at is not None,
@@ -1055,10 +1477,24 @@ def _act_to_todo(nudge, user, value):
     return f"{gate.ref(issue)} is back in Todo."
 
 
+def _act_still_on_it(nudge, user, value):
+    """The "Still on it" button on work that went quiet. The answer is the update: the item is marked as touched
+    now and the answer is kept in its history, so it no longer reads as silent — not on the next
+    steward run, not in the rollup — until it goes quiet again for SILENT_DAYS. (A "Not now" only
+    snoozes the question; this answers it.) A plain row update, so no signal fires and no other
+    check is set off by it."""
+    issue = _issue_for(nudge, user.id)
+    Issue.issue_objects.filter(pk=issue.pk).update(updated_at=timezone.now())
+    _comment(issue, user.id, "Still on it.")
+    return f"Noted. The PMO will only ask again if {gate.ref(issue)} goes quiet for another {rules.SILENT_DAYS} days."
+
+
 def _act_set_project_kind(nudge, user, value):
     project = _project_for(nudge, user.id)
+    if value == FOLDER:
+        return _mark_folder(project, user)
     if value not in ProjectKind.values:
-        raise ActionError("Pick Project or Ops Desk.")
+        raise ActionError("Pick Project, Ops Desk or admin folder.")
     profile = ProjectProfile.objects.filter(project=project).first()
     if profile:
         profile.kind = value
@@ -1067,6 +1503,27 @@ def _act_set_project_kind(nudge, user, value):
         ProjectProfile.objects.create(project=project, kind=value)
     raise_project_setup(project, user.id, respect_snooze=False)
     return f"{project.name} is {'an Ops Desk' if value == ProjectKind.OPS else 'a finite project'}."
+
+
+def _mark_folder(project, user):
+    """The "An admin folder (archive it)" answer, kept on the record as a Decision, so nobody asks what kind of
+    work it is again and the audit proposes archiving it; then one workspace admin is asked to empty
+    and archive it (archiving is theirs to do in Plane)."""
+    who = "The lead" if project.project_lead_id == user.id else "An admin"
+    Decision.objects.create(
+        workspace_id=project.workspace_id,
+        project=project,
+        kind=DecisionKind.ARCHIVE,
+        note=f"{who} says this is an admin folder, not a project.",
+        changes={FOLDER: [None, True]},
+        decided_by=user,
+    )
+    asked = raise_folder(project)
+    if asked is None:
+        return f"Noted: {project.name} is an admin folder."
+    if asked.user_id == user.id:
+        return f"Noted: {project.name} is an admin folder. Move or close its open items, then archive it."
+    return f"Noted: {project.name} is an admin folder. A workspace admin will be asked to archive it."
 
 
 def _act_claim_project(nudge, user, value):
@@ -1138,7 +1595,9 @@ def _act_sync_cycle(nudge, user, value):
     program = Program.objects.filter(id=nudge.program_id).first()
     if not program:
         raise ActionError("That program no longer exists.", 404)
-    if program.owner_id != user.id and not is_instance_admin(user.id):
+    # Fork addition: the Program Lead only while still a member of the program's workspace
+    lead = program.owner_id == user.id and in_workspace(user.id, program.workspace_id)
+    if not lead and not is_instance_admin(user.id):
         raise ActionError("Only the Program Lead or an admin can do this.", 403)
     result = sync_program(program, actor_id=user.id)
     created = result["created"]
@@ -1185,11 +1644,16 @@ def _act_set_portfolio_owner(nudge, user, value):
     profile = PortfolioProfile.objects.select_for_update().filter(workspace_id=nudge.workspace_id).first()
     if profile is None or profile.kind != PortfolioKind.PORTFOLIO:
         raise ActionError("That workspace isn't a Portfolio any more.", 409)
-    if not decisions.can_decide_portfolio(user, nudge.workspace_id, profile):
+    # Fork addition: deciding needs a current place in the workspace, not just an old title in it
+    if not in_workspace(user.id, nudge.workspace_id) or not decisions.can_decide_portfolio(
+        user, nudge.workspace_id, profile
+    ):
         raise ActionError("Only a workspace admin or a PMO admin can name the owner.", 403)
     owner = User.objects.filter(id=value, is_active=True).first()
     if owner is None:
         raise ActionError("That person can't own it: their account isn't active.", 409)
+    if not in_workspace(owner.id, nudge.workspace_id):
+        raise ActionError("That person isn't a member of this workspace any more.", 409)
     profile.owner = owner
     profile.save(update_fields=["owner", "updated_at"])
     name = Workspace.objects.filter(id=nudge.workspace_id).values_list("name", flat=True).first() or "it"
@@ -1198,7 +1662,12 @@ def _act_set_portfolio_owner(nudge, user, value):
 
 def _act_not_duplicates(nudge, user, value):
     """The "Different clients" button on a duplicates nudge. Kept as a Decision on the workspace,
-    so the PMO doesn't suggest the merge again and the review can see who said so."""
+    so the PMO doesn't suggest the merge again and the review can see who said so.
+
+    Fork addition: the note names no other workspace. The workspace's own members read its
+    decisions, and the look-alikes may be clients they have no access to; the ids are kept in
+    changes only (steward.distinct_pairs reads them, and the rollup leaves them out for non-admins).
+    """
     if not is_instance_admin(user.id):
         raise ActionError("Only a PMO admin can settle this.", 403)
     targets = [
@@ -1208,11 +1677,12 @@ def _act_not_duplicates(nudge, user, value):
     ]
     if not targets or not nudge.workspace_id:
         raise ActionError("That option isn't available any more.", 409)
-    names = list(Workspace.objects.filter(id__in=targets).values_list("name", flat=True))
     Decision.objects.create(
         workspace_id=nudge.workspace_id,
         kind=DecisionKind.REVIEWED,
-        note=f"Not the same client as {rules.join_words(sorted(names))}.",
+        note="A PMO admin checked: this is a different client from the "
+        + ("Portfolio" if len(targets) == 1 else "Portfolios")
+        + " it looked like.",
         changes={"distinct_from": [[], targets]},
         decided_by=user,
     )
@@ -1225,6 +1695,7 @@ ACTIONS = {
     "set_due": _act_set_due,
     "complete": _act_complete,
     "to_todo": _act_to_todo,
+    "still_on_it": _act_still_on_it,
     "set_project_kind": _act_set_project_kind,
     "claim_project": _act_claim_project,
     "set_project_setup": _act_set_project_setup,
@@ -1251,8 +1722,13 @@ def act(nudge, user, action_id, value=None):
     if action_id == "snooze":
         dismiss(nudge)
         return "Okay — the PMO will ask again in a few days."
-    if action_id not in ACTIONS:
+    handler = _action_for(action_id)
+    if handler is None:
         raise ActionError("That isn't one of this nudge's options.")
+    # Fork addition: someone who has since left the workspace or project can't act on what's in it
+    if not can_see_nudge(nudge):
+        _close(nudge)
+        raise ActionError(_no_access_message(nudge), 403)
     if refresh(nudge):
         raise ActionError("That's already been settled, so there's nothing left to do here.", 409)
     nudge.refresh_from_db()  # the check may have rewritten its wording and buttons
@@ -1266,7 +1742,7 @@ def act(nudge, user, action_id, value=None):
         if str(value) not in {str(a.get("value")) for a in offered}:
             raise ActionError("That isn't one of this nudge's options.")
     with transaction.atomic():
-        result = ACTIONS[action_id](nudge, user, value)
+        result = handler(nudge, user, value)
     refresh(nudge)
     return result
 
@@ -1301,6 +1777,10 @@ def post_to_inbox(nudge):
         return False
     issue = Issue.issue_objects.filter(id=nudge.issue_id).select_related("project", "workspace", "state").first()
     if not issue:
+        return False
+    if nudge.kind == "gate" and routing.placement_only(gate.evaluate(issue)["violations"]):
+        # Fork addition: where work sits is settled by a decision at the review, not by chasing
+        # anyone's inbox; the card stays on the page for whoever can make it
         return False
     bot = None
     bot_email = getattr(settings, "PMO_GUIDE_SENDER_EMAIL", "")
@@ -1345,9 +1825,7 @@ def post_to_inbox(nudge):
 
 
 def _escape(text):
-    return (
-        str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-    )
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
 # ---------------------------------------------------------------------------------------

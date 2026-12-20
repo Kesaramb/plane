@@ -478,14 +478,11 @@ def transfer_cycle_issues(
     # Fork addition: carrying unfinished work into the next cycle is never refused by the PMO's
     # entry gate (it would strand legacy items mid-rollover), but the guide still dates undated
     # items to the new cycle's end and asks about what else they lack (plane/pmo/gate.py).
+    # Nothing carried over (every item was done) leaves nothing to look at, so nothing is queued.
     from plane.pmo import guide as pmo_guide
 
-    pmo_guide.later(
-        "items_entered_cycle",
-        [entry["issue_id"] for entry in update_cycle_issue_activity],
-        str(new_cycle_id),
-        str(user_id) if user_id else None,
-        False,
-    )
+    moved = [entry["issue_id"] for entry in update_cycle_issue_activity]
+    if moved:
+        pmo_guide.later("items_entered_cycle", moved, str(new_cycle_id), str(user_id) if user_id else None, False)
 
     return {"success": True}

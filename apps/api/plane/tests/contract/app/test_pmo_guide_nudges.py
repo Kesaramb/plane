@@ -136,13 +136,15 @@ class TestList:
         assert response.data == {"nudges": [], "open": 0, "poll_seconds": 30}
         assert Nudge.objects.get(pk=nudge.pk).resolved_at is not None
 
-    def test_a_gap_fixed_without_touching_the_item_drops_out_within_a_minute(self, session_client, project, lead):
+    def test_a_gap_fixed_without_touching_the_item_drops_out_after_the_recheck_interval(
+        self, session_client, project, lead
+    ):
         nudge = guide.raise_classify_project(project, lead.id)
         ProjectProfile.objects.create(project=project, kind="ops")  # e.g. set on the PMO dashboard
 
         # checked moments ago: the poll doesn't pay for another check yet
         assert session_client.get(LIST).data["open"] == 1
-        world.age(nudge, seconds=61)
+        world.age(nudge)
         assert session_client.get(LIST).data["open"] == 0
 
     def test_with_the_guide_switched_off_only_refusals_are_explained(self, session_client, settings, project, lead):

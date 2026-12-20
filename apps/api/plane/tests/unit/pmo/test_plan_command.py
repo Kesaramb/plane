@@ -27,7 +27,7 @@ from plane.db.models import (
     Team,
     TeamMember,
 )
-from plane.pmo import gate, hierarchy, plan
+from plane.pmo import decisions, gate, hierarchy, plan
 from plane.tests.pmo_guide_world import Quiet
 from plane.tests.unit.pmo import hierarchy_world as w
 
@@ -419,6 +419,20 @@ class TestPortfolios:
         assert decision.decided_by == world["operator"] and decision.note == "Same client, second spelling."
         assert PortfolioProfile.objects.get(workspace=older).merged_into_id == world["acme"].id
         assert any("re-points acme-old at acme" in t for t in texts(report, "portfolios"))
+
+    def test_the_default_merge_note_names_no_workspace(self, world, tmp_path):
+        # The duplicate's own members read its decisions, and may not see the Portfolio it went into:
+        # the target is kept in changes, which only PMO admins are shown (hierarchy.decision_changes).
+        data = {
+            "portfolios": [{"workspace": "acme", "kind": "portfolio"}, {"workspace": "acme-co", "merged_into": "acme"}]
+        }
+        apply(write_plan(tmp_path, data), "--commit")
+        decision = Decision.objects.get(kind="merge")
+        assert decision.note == "Folded into its canonical Portfolio."
+        assert decision.changes == {"merged_into": [None, "acme"]}
+        member_view = decisions.serialize(decision, admin=False)
+        assert member_view["changes"] == {} and "acme" not in member_view["note"].lower()
+        assert decisions.serialize(decision)["changes"] == {"merged_into": [None, "acme"]}
 
     def test_merge_into_something_that_isnt_a_portfolio_is_refused(self, world, tmp_path):
         data = {"portfolios": [{"workspace": "acme-co", "merged_into": "alex"}]}

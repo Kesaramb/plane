@@ -34,9 +34,13 @@
 #
 # WHO SEES WHAT
 # Instance admins see everything (optionally narrowed to one workspace and the duplicates folded
-# into it). Everyone else sees only workspaces they are an active member of: nothing about other
-# workspaces leaks, not even a name. A merged duplicate is folded into its canonical portfolio only
-# when the viewer can see both. A public-API token tied to one workspace sees only that one.
+# into it). Everyone else sees only workspaces they are an active member of (not as a guest), and
+# inside them only the projects Plane itself lets them read: those they are an active member of.
+# Items, counts, a program's projects, its anchor and the decisions about a project all follow
+# that, so nothing about other workspaces or private projects leaks, not even a name. A merged
+# duplicate is folded into its canonical portfolio only when the viewer can see both. A
+# public-API token tied to one workspace sees only that one, and is never treated as a PMO admin
+# (no Teams section, no admin flag), whoever owns it.
 #
 # SYNCHRONIZED CYCLES (§4 Part 2)
 # sync_plan() / sync_program_cycles() put a program's projects on one shared cycle: the lead
@@ -50,7 +54,7 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery, Value
+from django.db.models import Count, Exists, F, IntegerField, Max, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -58,6 +62,7 @@ from plane.db.models import (
     Cycle,
     CycleIssue,
     Decision,
+    DecisionKind,
     Issue,
     IssueAssignee,
     IssueRelation,
@@ -85,6 +90,10 @@ from . import gate, rules
 REVIEW_STALE_DAYS = 8
 # Most items shown per list on a project; the counts still say how many there are.
 LIST_CAP = 20
+# Decision changes that name other workspaces (the look-alikes a "Different clients" answer was
+# about, the target a duplicate was folded into). Only PMO admins are shown them: a workspace's own
+# members read its decisions, and they may have no access to those other workspaces.
+ADMIN_ONLY_CHANGES = ("distinct_from", "merged_into")
 # Team load: hours due over the next working week against an 8h day (the Quest Board's budget).
 HOURS_PER_DAY = 8
 WORKING_DAYS = 5
@@ -222,6 +231,47 @@ def _person(users, user_id):
     return {"id": str(user_id), "name": person_name(users.get(user_id))}
 
 
+def pmo_zone():
+    return getattr(settings, "PMO_TIME_ZONE", "UTC") or "UTC"
+
+
+def pmo_today():
+    """Today on the PMO's own calendar (settings.PMO_TIME_ZONE): for what belongs to no single
+    project, such as a program's days left or the team-load week."""
+    return rules.local_today(rules.zone_name(None, pmo_zone()))
+
+
+def project_todays(rows, today=None):
+    """{project id: today where its team works} for project rows with "id" and "timezone".
+
+    Fork addition: a due date is a calendar date, so "overdue" depends on whose calendar it is. The
+    server's UTC date is a day behind east of UTC every early morning (rules.zone_name: a project's
+    own timezone, else the PMO's). A given `today` pins every project to it (tests, a fixed audit).
+    """
+    out, by_zone = {}, {}
+    for row in rows:
+        if today is not None:
+            out[row["id"]] = today
+            continue
+        zone = row.get("timezone")
+        if zone not in by_zone:
+            by_zone[zone] = rules.local_today(rules.zone_name(zone, pmo_zone()))
+        out[row["id"]] = by_zone[zone]
+    return out
+
+
+def overdue_q(todays):
+    """Q: the item is due before its project's today. todays: {project id: date} (project_todays).
+    There are only ever a few distinct dates, so this stays a short OR however many projects."""
+    by_day = {}
+    for project_id, day in todays.items():
+        by_day.setdefault(day, []).append(project_id)
+    found = Q(pk__isnull=True)  # matches nothing: no projects, nothing overdue
+    for day, ids in by_day.items():
+        found |= Q(project_id__in=ids, target_date__lt=day)
+    return found
+
+
 def _stale(last_reviewed_at, now):
     return last_reviewed_at is None or last_reviewed_at < now - datetime.timedelta(days=REVIEW_STALE_DAYS)
 
@@ -252,22 +302,31 @@ def is_instance_admin(user_id):
 
 
 def scope_for(user, slug=None, token_workspace_id=None):
-    """The workspaces a caller may see: {"workspace_ids": set or None (everything), "admin": bool}.
+    """What a caller may see.
 
-    Instance admins see everything; anyone else, only workspaces they are an active member of.
-    A token tied to one workspace narrows that to the one. ?workspace=<slug> narrows further, to
-    that workspace and the duplicates folded into it; a slug the caller can't see answers exactly
-    like one that doesn't exist, so the answer says nothing about other people's workspaces.
+    {"workspace_ids": set or None (everything), "project_ids": set or None (every project of
+     those workspaces), "admin": bool, "token_workspace_id": the workspace a token is tied to, or None}
+
+    Instance admins see everything; anyone else, only workspaces they are an active member of (a
+    workspace guest is not: Plane shows guests only what they were invited to), and inside them
+    only the projects they may read in Plane (visible_project_ids). A token tied to one workspace
+    narrows that to the one, and is never "admin": an integration set up for one client gets that
+    client's rollup, not the PMO's own view. ?workspace=<slug> narrows further, to that workspace
+    and the duplicates folded into it; a slug the caller can't see answers exactly like one that
+    doesn't exist, so the answer says nothing about other people's workspaces.
     """
-    admin = bool(user and is_instance_admin(user.id))
-    if admin:
+    instance_admin = bool(user and is_instance_admin(user.id))
+    if instance_admin:
         ids = None
     elif user is None:
         ids = set()
     else:
         ids = set(
             WorkspaceMember.objects.filter(
-                member_id=user.id, is_active=True, workspace__deleted_at__isnull=True
+                member_id=user.id,
+                is_active=True,
+                role__gte=gate.MEMBER_ROLE,
+                workspace__deleted_at__isnull=True,
             ).values_list("workspace_id", flat=True)
         )
     if token_workspace_id:
@@ -282,7 +341,27 @@ def scope_for(user, slug=None, token_workspace_id=None):
         )
         narrowed = {workspace_id} | folded
         ids = narrowed if ids is None else narrowed & ids
-    return {"workspace_ids": ids, "admin": admin}
+    return {
+        "workspace_ids": ids,
+        # Fork addition: an instance admin reads every project of the workspaces in scope (a token
+        # narrows the workspaces, not what the person may read inside them); anyone else, their own.
+        "project_ids": None if instance_admin else visible_project_ids(getattr(user, "id", None), ids),
+        "admin": instance_admin and not token_workspace_id,
+        "token_workspace_id": token_workspace_id or None,
+    }
+
+
+def visible_project_ids(user_id, workspace_ids=None):
+    """The projects whose work someone who isn't a PMO admin may read: the ones they are an active
+    member of, as Plane decides it (allow_permission) — a project guest only when they administer
+    the workspace. Archived projects are included: decisions about them stay readable."""
+    if not user_id or workspace_ids == set():
+        return set()
+    rows = ProjectMember.objects.filter(member_id=user_id, is_active=True, project__deleted_at__isnull=True)
+    if workspace_ids is not None:
+        rows = rows.filter(project__workspace_id__in=workspace_ids)
+    rows = rows.filter(Q(role__gte=gate.MEMBER_ROLE) | Q(project__workspace_id__in=admin_workspace_ids(user_id)))
+    return set(rows.values_list("project_id", flat=True))
 
 
 def admin_workspace_ids(user_id):
@@ -599,23 +678,38 @@ def sync_program_cycles(program, actor_id=None):
 # ---------------------------------------------------------------------------------------
 # the rollup
 # ---------------------------------------------------------------------------------------
-def build_hierarchy(viewer=None, workspace_ids=None, today=None):
+def build_hierarchy(viewer=None, workspace_ids=None, today=None, scope=None):
     """The rollup the three review meetings run from (audit §5).
 
     viewer: the person asking (None for the system: everything visible, nothing decidable).
-    workspace_ids: the workspaces in scope (scope_for), or None for every workspace.
-    today: the date overdue is measured against (default: today in the active timezone).
+    workspace_ids: the workspaces in scope, or None for every workspace.
+    scope: scope_for(...) for the caller; when given, it decides the workspaces, the projects and
+        whether the caller is treated as a PMO admin. Without it, a viewer who isn't an instance
+        admin still sees only the projects they may read (visible_project_ids).
+    today: pins the date overdue is measured against. By default each project's own today
+        (project_todays), and the PMO's calendar for what belongs to no single project.
     """
-    return _Rollup(viewer, workspace_ids, today or timezone.localdate(), timezone.now()).build()
+    if scope is not None:
+        workspace_ids = scope["workspace_ids"]
+    return _Rollup(viewer, workspace_ids, today, timezone.now(), scope=scope).build()
 
 
 class _Rollup:
-    def __init__(self, viewer, workspace_ids, today, now):
+    def __init__(self, viewer, workspace_ids, today, now, scope=None):
         self.viewer = viewer
         self.viewer_id = getattr(viewer, "id", None)
-        self.admin = viewer is None or is_instance_admin(self.viewer_id)
+        # May decide anything and read every project: the system, or an instance admin.
+        self.instance_admin = viewer is None or is_instance_admin(self.viewer_id)
+        # The PMO's own view (admin flag, the Teams section). Never for a token tied to one workspace.
+        self.admin = self.instance_admin if scope is None else viewer is None or bool(scope.get("admin"))
+        self.token_workspace_id = (scope or {}).get("token_workspace_id")
+        if scope is not None and "project_ids" in scope:
+            self.project_scope = scope["project_ids"]
+        else:
+            self.project_scope = None if self.instance_admin else visible_project_ids(self.viewer_id, workspace_ids)
         self.scope = None if workspace_ids is None else {_uuid(w) for w in workspace_ids if _uuid(w)}
-        self.today = today
+        self.fixed_today = today
+        self.today = today or pmo_today()
         self.now = now
         self.silent_before = now - datetime.timedelta(days=rules.SILENT_DAYS)
         self.user_ids = set()
@@ -634,12 +728,28 @@ class _Rollup:
         projects = Project.objects.filter(workspace_id__in=ws_ids).values(
             "id", "name", "identifier", "workspace_id", "project_lead_id", "archived_at", "timezone"
         )
+        if self.project_scope is not None:
+            projects = projects.filter(id__in=self.project_scope)
         self.projects, self.archived_projects = {}, {}
         for row in projects.order_by("name"):
             (self.archived_projects if row["archived_at"] else self.projects)[row["id"]] = row
+        self.project_today = project_todays(self.projects.values(), self.fixed_today)
         self.project_profiles = {
             pp.project_id: pp for pp in ProjectProfile.objects.filter(project_id__in=self.projects)
         }
+        # When each folded duplicate was folded: only work created after it is "new work" there (rules.py).
+        merged = {
+            ws_id: p.updated_at for ws_id, p in self.profiles.items() if p.merged_into_id and p.merged_into_id != ws_id
+        }
+        if merged:
+            merged.update(
+                Decision.objects.filter(workspace_id__in=list(merged), kind=DecisionKind.MERGE)
+                .order_by()
+                .values("workspace_id")
+                .annotate(latest=Max("created_at"))
+                .values_list("workspace_id", "latest")
+            )
+        self.merged_at = merged
 
         self.programs = list(Program.objects.filter(workspace_id__in=ws_ids).order_by("code"))
         self.facts = program_facts_bulk(self.programs)
@@ -665,7 +775,7 @@ class _Rollup:
                 in_progress=Count("id", filter=Q(state__group=rules.STARTED)),
                 completed=Count("id", filter=Q(state__group="completed")),
                 cancelled=Count("id", filter=Q(state__group="cancelled")),
-                overdue=Count("id", filter=Q(state__group__in=rules.OPEN_GROUPS, target_date__lt=self.today)),
+                overdue=Count("id", filter=Q(state__group__in=rules.OPEN_GROUPS) & overdue_q(self.project_today)),
                 silent=Count("id", filter=Q(state__group=rules.STARTED, updated_at__lt=self.silent_before)),
                 unassigned_open=Count("id", filter=Q(state__group__in=rules.OPEN_GROUPS, owners=0)),
                 no_due_date_open=Count("id", filter=Q(state__group__in=rules.OPEN_GROUPS, target_date__isnull=True)),
@@ -700,6 +810,7 @@ class _Rollup:
                 "state__group",
                 "target_date",
                 "updated_at",
+                "created_at",
                 "estimate_point__value",
             )
         )
@@ -730,10 +841,14 @@ class _Rollup:
         ).values_list("issue_id", "cycle_id"):
             self.item_cycles.setdefault(issue_id, set()).add(cycle_id)
 
+        decisions = Decision.objects.filter(
+            workspace_id__in=ws_ids, created_at__gte=self.now - datetime.timedelta(days=90)
+        )
+        if self.project_scope is not None:
+            # a decision about a project is as private as the project's own work
+            decisions = decisions.filter(Q(project_id__isnull=True) | Q(project_id__in=self.project_scope))
         self.decisions = list(
-            Decision.objects.filter(workspace_id__in=ws_ids, created_at__gte=self.now - datetime.timedelta(days=90))
-            .order_by("-created_at")
-            .values(
+            decisions.order_by("-created_at").values(
                 "id",
                 "workspace_id",
                 "program_id",
@@ -794,20 +909,22 @@ class _Rollup:
         return not (profile and (profile.kind == PortfolioKind.TEMPLATE or profile.status in CLOSED_PORTFOLIO))
 
     def place(self, project_id):
-        """The gate's placement context (gate.place_context), from what is already loaded."""
+        """The gate's placement context (gate.place_context), from what is already loaded. Its
+        verdict on an item also needs the item's created_at (rules.gate_violations)."""
         project = self.projects[project_id]
         profile = self.profiles.get(project["workspace_id"])
         program = self.program_of.get(project_id)
-        merged = (
-            str(profile.merged_into_id)
-            if profile and profile.merged_into_id and profile.merged_into_id != profile.workspace_id
-            else None
-        )
+        folded = bool(profile and profile.merged_into_id and profile.merged_into_id != profile.workspace_id)
+        kind = profile.kind if profile else None
+        project_profile = self.project_profiles.get(project_id)
         return {
-            "kind": profile.kind if profile else None,
+            "kind": kind,
             "status": profile.status if profile else None,
-            "merged_into": merged,
+            "merged_into": str(profile.merged_into_id) if folded else None,
+            "merged_at": self.merged_at.get(profile.workspace_id) if folded else None,
             "program_status": program.status if program else None,
+            # only read in an intake workspace, where an Ops Desk holds approved ops (as the gate does)
+            "project_kind": project_profile.kind if kind == PortfolioKind.INTAKE and project_profile else None,
         }
 
     # ---------------------------------------------------------------- items
@@ -830,7 +947,7 @@ class _Rollup:
             started = row["state__group"] == rules.STARTED
             in_live_cycle = bool(cycles)
             active = started or in_live_cycle
-            overdue = bool(row["target_date"] and row["target_date"] < self.today)
+            overdue = bool(row["target_date"] and row["target_date"] < self.project_today[pid])
             silent = started and row["updated_at"] < self.silent_before
             row["_owners"] = owners
             row["_in_current"] = bool(cycles & current)
@@ -853,7 +970,11 @@ class _Rollup:
                     stats["gaps"] += 1
             if active:
                 action = rules.CYCLE if in_live_cycle else rules.START
-                passing = not rules.gate_violations(len(owners), bool(row["target_date"]), self.place(pid), action)
+                # Fork addition: created_at, so work already in a duplicate when it was folded is
+                # judged like any other work rather than failing as "new work belongs elsewhere".
+                passing = not rules.gate_violations(
+                    len(owners), bool(row["target_date"]), self.place(pid), action, created_at=row["created_at"]
+                )
                 gate_stats = self.project_gate.setdefault(pid, {"active": 0, "passing": 0})
                 gate_stats["active"] += 1
                 gate_stats["passing"] += int(passing)
@@ -933,8 +1054,9 @@ class _Rollup:
         if len(current_ids) > 1:
             names = rules.join_words([cycles[cid]["name"] for cid in current_ids])
             problems.append(rules._p("many_current_cycles", f"More than one current cycle ({names}): keep one."))
+        today = self.project_today[project_id]
         if kind == ProjectKind.PROJECT and profile and profile.target_date and counts["open"]:
-            if profile.target_date < self.today:
+            if profile.target_date < today:
                 problems.append(
                     rules._p("past_end_date", "Past its end date with work still open: finish it or move the date.")
                 )
@@ -960,7 +1082,7 @@ class _Rollup:
             "start_date": _iso(profile.start_date if profile else None),
             "target_date": _iso(profile.target_date if profile else None),
             "deliverable": profile.deliverable if profile else "",
-            "days_left": (profile.target_date - self.today).days if profile and profile.target_date else None,
+            "days_left": (profile.target_date - today).days if profile and profile.target_date else None,
             "program": {"id": str(program.id), "code": program.code} if program else None,
             "counts": counts,
             # ops desks never contribute to a completion percentage (audit §3)
@@ -982,7 +1104,7 @@ class _Rollup:
         out = []
         for d in self.decisions:
             if predicate(d):
-                out.append(serialize_decision_row(d, self.users))
+                out.append(serialize_decision_row(d, self.users, admin=self.admin))
                 if len(out) >= limit:
                     break
         return out
@@ -992,8 +1114,12 @@ class _Rollup:
         member_ids = [pid for pid in self.program_links.get(program.id, []) if pid in self.projects]
         visible = [self.projects[pid] for pid in member_ids]
         kinds = {pid: getattr(self.project_profiles.get(pid), "kind", None) for pid in member_ids}
+        # The anchor's details only when the viewer may read its project (an anchor can sit in a
+        # duplicate or a private project they can't open); whether the outcome happened, always.
+        anchor_done = facts["anchor"]["done"] if facts["anchor"] else None
         anchor = self.anchors.get(program.anchor_issue_id)
-        anchor_done = anchor["done"] if anchor else None
+        if anchor is None and anchor_done is not None:
+            anchor = {"done": anchor_done}
         problems = rules.program_problems(facts) + program_extra_problems(program, anchor_done)
 
         done = total = 0
@@ -1021,6 +1147,17 @@ class _Rollup:
             if late:
                 problems.append(
                     rules._p("handoffs_overdue", f"{len(late)} handoff{'s are' if len(late) != 1 else ' is'} overdue.")
+                )
+            anchor_due = self.anchor_due(program)
+            if anchor_due:
+                # Fork addition: the steward asks the Program Lead about this (steward.program_timing),
+                # so the Program Sync's own list says it too, in the same words.
+                problems.append(
+                    rules._p(
+                        "anchor_overdue",
+                        f"The anchor item was due {anchor_due:%a %d %b} and isn't done yet: land it, "
+                        "or agree a new date at the Program Sync.",
+                    )
                 )
             review = _review_problem(program.last_reviewed_at, self.now, "Program Sync")
             if review:
@@ -1140,11 +1277,25 @@ class _Rollup:
             "problems": problems,
         }
 
+    def anchor_due(self, program):
+        """The anchor item's due date when that has passed with the anchor still open, read on its
+        project's calendar as steward.program_timing reads it; else None. Only for an anchor the
+        viewer may read, so its date says nothing about a project they can't open."""
+        row = self._anchor_rows.get(program.anchor_issue_id, (None,))[0]
+        if not row or row["state__group"] not in rules.OPEN_GROUPS or not row["target_date"]:
+            return None
+        today = self.project_today.get(row["project_id"]) or self.fixed_today
+        if today is None:  # an archived project's anchor: its own calendar all the same
+            today = rules.local_today(rules.zone_name(row["project__timezone"], pmo_zone()))
+        return row["target_date"] if row["target_date"] < today else None
+
     def load_program_details(self):
-        """Anchors and handoffs for the programs in scope: a few queries for all of them."""
+        """Anchors and handoffs for the programs in scope: a few queries for all of them. Only
+        anchors in projects the viewer may read (live or archived) are read in full."""
+        readable = set(self.projects) | set(self.archived_projects)
         anchor_ids = [p.anchor_issue_id for p in self.programs if p.anchor_issue_id]
         rows = list(
-            Issue.objects.filter(id__in=anchor_ids).values(
+            Issue.objects.filter(id__in=anchor_ids, project_id__in=readable).values(
                 "id",
                 "name",
                 "sequence_id",
@@ -1154,10 +1305,11 @@ class _Rollup:
                 "state__name",
                 "state__group",
                 "target_date",
+                "project__timezone",
             )
         )
         owners = {}
-        for issue_id, assignee_id in live_owner_rows(Q(issue_id__in=anchor_ids)):
+        for issue_id, assignee_id in live_owner_rows(Q(issue_id__in=[r["id"] for r in rows])):
             owners.setdefault(issue_id, []).append(assignee_id)
             self.user_ids.add(assignee_id)
         self._anchor_rows = {r["id"]: (r, owners.get(r["id"], [])) for r in rows}
@@ -1228,6 +1380,7 @@ class _Rollup:
                 if up_project in members and down_project in members:
                     open_upstream = r[f"{upstream}__state__group"] not in CLOSED_GROUPS
                     due = r[f"{upstream}__target_date"]
+                    up_today = self.project_today.get(up_project, self.today)
                     self.handoffs.setdefault(program_id, []).append(
                         {
                             "id": str(r["id"]),
@@ -1235,7 +1388,7 @@ class _Rollup:
                             "from": self.handoff_side(r, upstream),
                             "to": self.handoff_side(r, downstream),
                             "done": not open_upstream,
-                            "overdue": bool(open_upstream and due and due < self.today),
+                            "overdue": bool(open_upstream and due and due < up_today),
                         }
                     )
         for items in self.handoffs.values():
@@ -1255,16 +1408,17 @@ class _Rollup:
             "url": f"/{r[f'{side}__workspace__slug']}/projects/{r[f'{side}__project_id']}/issues/{r[f'{side}__id']}",
         }
 
+    # can_decide mirrors decisions.py, which asks who the person is, not how they signed in.
     def can_decide_program(self, program):
         if self.viewer_id is None:
             return False
-        return self.admin or program.owner_id == self.viewer_id or program.workspace_id in self.decider_ws
+        return self.instance_admin or program.owner_id == self.viewer_id or program.workspace_id in self.decider_ws
 
     def can_decide_portfolio(self, ws_id):
         if self.viewer_id is None:
             return False
         profile = self.profiles.get(ws_id)
-        return self.admin or ws_id in self.decider_ws or bool(profile and profile.owner_id == self.viewer_id)
+        return self.instance_admin or ws_id in self.decider_ws or bool(profile and profile.owner_id == self.viewer_id)
 
     def sum_counts(self, project_ids):
         total = _empty_counts()
@@ -1453,12 +1607,18 @@ class _Rollup:
         if home is None:
             coverage["missing_core_teams"] = [label for _, label in CORE_TEAMS]
             return [], coverage
+        # Who is on which team, and their load across every portfolio, is the PMO's own view: shown
+        # to its admins and to members (not guests) of the teams' workspace, never to a token tied
+        # to another workspace, whoever owns it.
         visible = (
             self.viewer_id is None
             or self.admin
-            or WorkspaceMember.objects.filter(
-                workspace_id=home["id"], member_id=self.viewer_id, is_active=True
-            ).exists()
+            or (
+                self.token_workspace_id in (None, home["id"])
+                and WorkspaceMember.objects.filter(
+                    workspace_id=home["id"], member_id=self.viewer_id, is_active=True, role__gte=gate.MEMBER_ROLE
+                ).exists()
+            )
         )
         if not visible:
             return [], coverage
@@ -1714,13 +1874,24 @@ def _str(value):
     return str(value) if value else None
 
 
-def serialize_decision_row(d, users):
-    """A Decision as JSON, from a .values() row (the rollup) — decisions.serialize does model rows."""
+def decision_changes(changes, admin):
+    """A decision's {field: [old, new]}, without what names other workspaces unless the reader is a
+    PMO admin (ADMIN_ONLY_CHANGES)."""
+    changes = dict(changes or {})
+    if not admin:
+        for key in ADMIN_ONLY_CHANGES:
+            changes.pop(key, None)
+    return changes
+
+
+def serialize_decision_row(d, users, admin=True):
+    """A Decision as JSON, from a .values() row (the rollup) — decisions.serialize does model rows.
+    admin: whether the reader is a PMO admin (decision_changes)."""
     return {
         "id": str(d["id"]),
         "kind": d["kind"],
         "note": d["note"],
-        "changes": d["changes"] or {},
+        "changes": decision_changes(d["changes"], admin),
         "decided_by": _person(users, d["decided_by_id"]),
         "created_at": _iso(d["created_at"]),
         "workspace_id": _str(d["workspace_id"]),

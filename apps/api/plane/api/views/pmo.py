@@ -9,8 +9,9 @@
 # pmo_hierarchy.py): both wrap plane/pmo/hierarchy.py and plane/pmo/decisions.py.
 #
 # A token issued for one workspace (APIToken.workspace) sees only that workspace, whoever owns
-# it: an integration set up for one client must not read the others. A token without one sees
-# what its owner would see signed in.
+# it: an integration set up for one client must not read the others. It is never treated as a PMO
+# admin either (no admin flag, no Teams section), even when its owner is one. A token without one
+# sees what its owner would see signed in.
 from rest_framework import status
 from rest_framework.response import Response
 
@@ -38,7 +39,7 @@ class PMOHierarchyAPIEndpoint(BaseAPIView):
             scope = _scope(request, request.query_params.get("workspace") or None)
         except hierarchy.ScopeError as error:
             return Response({"error": error.message}, status=error.status)
-        return Response(hierarchy.build_hierarchy(viewer=request.user, workspace_ids=scope["workspace_ids"]))
+        return Response(hierarchy.build_hierarchy(viewer=request.user, scope=scope))
 
 
 class PMODecisionAPIEndpoint(BaseAPIView):
@@ -57,9 +58,14 @@ class PMODecisionAPIEndpoint(BaseAPIView):
         return Response({"results": items})
 
     def post(self, request):
+        scope = _scope(request)
+        data = request.data if isinstance(request.data, dict) else {}
         try:
-            decision, message = decisions.record(request.user, request.data, _scope(request))
+            decision, message = decisions.record(request.user, data, scope)
         except decisions.DecisionError as error:
             return Response({"error": error.message}, status=error.status)
         decision = Decision.objects.select_related("workspace", "program", "project", "decided_by").get(pk=decision.pk)
-        return Response({"message": message, "decision": decisions.serialize(decision)}, status=status.HTTP_201_CREATED)
+        return Response(
+            {"message": message, "decision": decisions.serialize(decision, admin=scope["admin"])},
+            status=status.HTTP_201_CREATED,
+        )

@@ -33,7 +33,7 @@ from plane.utils.order_queryset import order_issue_queryset
 from plane.utils.paginator import GroupedOffsetPaginator, SubGroupedOffsetPaginator
 from plane.app.permissions import allow_permission, ROLE
 from plane.pmo import guide as pmo_guide
-from plane.pmo.gate import guard_cycle_add
+from plane.pmo.gate import NOT_IN_PROJECT, guard_cycle_add, not_in_project
 from plane.utils.host import base_host
 from plane.utils.filters import ComplexFilterBackend
 from plane.utils.filters import IssueFilterSet
@@ -236,6 +236,12 @@ class CycleIssueViewSet(BaseViewSet):
                 {"error": "The Cycle has already been completed so no new issues can be added"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        # Fork addition: only this project's own live work items can join its cycles. Upstream
+        # links any id it is sent, and the PMO guide would then date an item in another project or
+        # workspace and describe it to someone who can't see it (plane/pmo/gate.py).
+        if not_in_project(project_id, issues):
+            return Response({"error": NOT_IN_PROJECT}, status=status.HTTP_400_BAD_REQUEST)
 
         # Fork addition: the PMO's "No Orphan Work" gate (plane/pmo/gate.py). Checked before
         # anything is written, so a refused batch adds nothing. Refuses only under "enforce".
