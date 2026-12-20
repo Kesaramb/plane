@@ -236,6 +236,21 @@
          transition:transform .4s cubic-bezier(.2,.9,.2,1),opacity .3s;z-index:50}
   #toast.show{transform:translateX(-50%) translateY(0);opacity:1;visibility:visible}
   .lvlup{color:var(--gold)}
+
+  /* ---- what the PMO still needs before a quest counts as active work ----
+     One owner, a due date, in a Portfolio ("No Orphan Work"). The fix sits on the chip
+     that names the gap, so following the rule is one click from where work is picked up. */
+  .needs{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:6px}
+  .need{border-radius:999px;padding:1px 8px;font-size:11px;line-height:1.5;border:1px solid #5a4a1f;
+        color:var(--gold);text-decoration:none;white-space:nowrap}
+  a.need:hover{border-color:var(--gold)}
+  .need.quiet{border-color:var(--line);color:var(--muted)}
+  button.pick{all:unset;cursor:pointer;border:1px solid var(--line);border-radius:999px;
+              padding:1px 8px;font-size:11px;color:var(--muted);line-height:1.5}
+  button.pick:hover{border-color:var(--xp);color:var(--xp2)}
+  button.pick[disabled]{opacity:.4;cursor:default}
+  /* every control here is reachable by keyboard; make where you are visible */
+  button:focus-visible,a:focus-visible{outline:2px solid var(--xp2);outline-offset:2px}
 </style>
 </head>
 <body>
@@ -498,10 +513,71 @@ function questRow(q, i) {
     '<div class="rank">' + (i + 1) + '</div>' +
     '<div class="body"><div class="t"><a href="' + esc(q.url) + '">' + esc(q.title) + '</a></div>' +
     '<div class="m">' + pri + late + due + timeboxHtml(q) +
-    '<span>' + esc(q.ref) + ' · ' + esc(q.project) + '</span></div></div>' +
+    '<span>' + esc(q.ref) + ' · ' + esc(q.project) + '</span></div>' + needsHtml(q) + '</div>' +
     '<div class="xp">+' + q.reward_xp + ' XP</div>' +
     actionsHtml(q) +
     '</div>';
+}
+
+// What the PMO still needs before this quest counts as active work (the server's
+// "pmo_needs", worded by the same rules as the entry gate). Only work that is active —
+// started, or in a running cycle — carries any; the rest of the board stays quiet.
+function needsHtml(q) {
+  var needs = q.pmo_needs || [];
+  if (!needs.length) return "";
+  var out = '<div class="needs">';
+  for (var i = 0; i < needs.length; i++) {
+    var n = needs[i], why = esc(sentence(n.text));
+    if (n.code === "no_due_date") {
+      out += '<span class="need" title="' + why + '">No due date</span>';
+      if (!readOnly()) {
+        var picks = dueChoices(q.cycle_end);
+        for (var k = 0; k < picks.length; k++) {
+          out += '<button class="pick" data-due="' + esc(q.id) + '" data-date="' + esc(picks[k].date) + '" ' +
+                 'title="Due ' + esc(picks[k].date) + '" aria-label="Due ' + esc(picks[k].label.toLowerCase()) +
+                 ', ' + esc(picks[k].date) + '">' + esc(picks[k].label) + '</button>';
+        }
+      }
+    } else if (n.code === "many_assignees") {
+      out += '<a class="need" href="' + esc(q.url) + '" title="' + why + '">' +
+             esc((n.count || "Several") + " owners \u2014 keep one") + '</a>';
+    } else if (n.code === "not_in_portfolio") {
+      out += '<span class="need quiet" title="' + why + '">Not in a Portfolio</span>';
+    } else {
+      out += '<span class="need quiet">' + why + '</span>';
+    }
+  }
+  return out + '</div>';
+}
+
+function sentence(text) {
+  text = String(text || "");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function isoDay(d) {
+  var m = d.getMonth() + 1, day = d.getDate();
+  return d.getFullYear() + "-" + (m < 10 ? "0" : "") + m + "-" + (day < 10 ? "0" : "") + day;
+}
+
+// The same dates the PMO's own cards offer (rules.due_choices on the server): today,
+// tomorrow, this week's Friday (next week's from Friday on), and the last day of the
+// item's running cycle. In the browser's own calendar, so "Today" means your today.
+function dueChoices(cycleEnd) {
+  var now = new Date();
+  var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  function plus(days) { return new Date(today.getFullYear(), today.getMonth(), today.getDate() + days); }
+  var weekday = (today.getDay() + 6) % 7;              // Monday 0 … Sunday 6, as Python counts
+  var toFriday = (4 - weekday + 7) % 7 || 7;
+  var out = [], seen = {};
+  var choices = [["Today", isoDay(today)], ["Tomorrow", isoDay(plus(1))], ["Friday", isoDay(plus(toFriday))]];
+  if (cycleEnd && cycleEnd >= isoDay(today)) choices.push(["End of cycle", cycleEnd]);
+  for (var i = 0; i < choices.length; i++) {
+    if (seen[choices[i][1]]) continue;
+    seen[choices[i][1]] = true;
+    out.push({label: choices[i][0], date: choices[i][1]});
+  }
+  return out;
 }
 
 // One click starts a block. No menu, no modal, no second decision — the whole point
@@ -654,6 +730,20 @@ document.addEventListener("click", function (e) {
       if (row) row.querySelectorAll("button.tbx").forEach(function (b) { b.disabled = false; });
       toast("⚠ " + esc(err.message));
     });
+});
+
+// a due date in one click, from a "No due date" chip
+document.addEventListener("click", function (e) {
+  var btn = e.target.closest("button[data-due]");
+  if (!btn) return;
+  var id = btn.getAttribute("data-due"), day = btn.getAttribute("data-date");
+  var row = btn.closest(".needs");
+  function lock(on) { if (row) row.querySelectorAll("button.pick").forEach(function (b) { b.disabled = on; }); }
+  lock(true);
+  api("/api/my-backlog/" + id + "/due/", {method: "POST", body: JSON.stringify({date: day})})
+    .then(function (r) { return r.ok ? r.json() : r.json().then(function (j) { throw new Error(j.error || "failed"); }); })
+    .then(function (res) { toast("\u2713 " + esc(res.message || "Due date set.")); return reload(); })
+    .catch(function (err) { lock(false); toast("\u26a0 " + esc(err.message)); });
 });
 
 document.addEventListener("click", function (e) {

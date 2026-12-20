@@ -9,15 +9,29 @@ import datetime
 import json
 import logging
 
-from django.db.models import Q
+from django.db.models import Count, Exists, OuterRef
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.response import Response
 
 from plane.app.views.base import BaseAPIView
 from plane.bgtasks.issue_activities_task import issue_activity
-from plane.db.models import EstimatePoint, FocusBlock, FocusOutcome, Issue, IssueAssignee, State, User
+from plane.db.models import (
+    CycleIssue,
+    EstimatePoint,
+    FocusBlock,
+    FocusOutcome,
+    Issue,
+    IssueAssignee,
+    PortfolioProfile,
+    ProgramProject,
+    ProjectMember,
+    State,
+    User,
+    Workspace,
+)
 from plane.license.models import InstanceAdmin
+from plane.pmo import gate, guide, rules
 
 OPEN = ["backlog", "unstarted", "started"]
 
@@ -273,6 +287,126 @@ def _resolve_subject(request):
     )
 
 
+# ---------------------------------------------------------------------------------------
+# What the PMO still needs on each quest ("No Orphan Work", plane/pmo/gate.py)
+#
+# The board is where people pick work up, so it is where a missing due date or a second owner
+# is cheapest to fix: a chip under the quest, with the fix one click away. gate.evaluate answers
+# the same question for one item in several queries; a board holds dozens of items, so these
+# helpers ask the same rules (plane/pmo/rules.py) for the whole board in a few aggregate
+# queries. _places mirrors gate.place_context for many workspaces at once; a test keeps the two
+# in step.
+# ---------------------------------------------------------------------------------------
+def _live_cycles(issue_ids):
+    """{issue id: the running or upcoming cycle it is in}, as gate.live_cycle, in one query."""
+    links = CycleIssue.objects.filter(
+        issue_id__in=issue_ids,
+        cycle__deleted_at__isnull=True,
+        cycle__archived_at__isnull=True,
+        cycle__end_date__gte=timezone.now(),
+    ).select_related("cycle", "cycle__project")
+    found = {}
+    for link in links:
+        found.setdefault(link.issue_id, link.cycle)
+    return found
+
+
+def _owner_counts(issue_ids):
+    """{issue id: live assignees who are active members of its project}, as gate.live_assignee_ids
+    counts them (a departed member is not a named owner), in one query."""
+    member = ProjectMember.objects.filter(
+        project_id=OuterRef("issue__project_id"),
+        member_id=OuterRef("assignee_id"),
+        is_active=True,
+        role__gte=gate.MEMBER_ROLE,
+    )
+    rows = (
+        IssueAssignee.objects.filter(issue_id__in=issue_ids)
+        .filter(Exists(member))
+        .order_by()
+        .values("issue_id")
+        .annotate(owners=Count("assignee_id", distinct=True))
+        .values_list("issue_id", "owners")
+    )
+    return dict(rows)
+
+
+def _places(items):
+    """{(workspace id, project id): place} for gate's rules — gate.place_context, batched."""
+    workspace_ids = {i.workspace_id for i in items}
+    project_ids = {i.project_id for i in items}
+    profiles = {p.workspace_id: p for p in PortfolioProfile.objects.filter(workspace_id__in=workspace_ids)}
+    targets = {
+        p.merged_into_id for p in profiles.values() if p.merged_into_id and p.merged_into_id != p.workspace_id
+    }
+    target_profiles = (
+        {p.workspace_id: p for p in PortfolioProfile.objects.filter(workspace_id__in=targets)} if targets else {}
+    )
+    target_names = dict(Workspace.objects.filter(id__in=targets).values_list("id", "name")) if targets else {}
+    programs = {}
+    for link in ProgramProject.objects.filter(
+        project_id__in=project_ids, program__deleted_at__isnull=True
+    ).select_related("program"):
+        programs.setdefault(link.project_id, link.program)
+    default = gate.default_mode()
+
+    places = {}
+    for workspace_id, project_id in {(i.workspace_id, i.project_id) for i in items}:
+        profile = profiles.get(workspace_id)
+        place = {
+            "kind": profile.kind if profile else None,
+            "status": profile.status if profile else None,
+            "merged_into": None,
+            "merged_into_name": None,
+            "merged_into_kind": None,
+            "program_status": None,
+            "program_code": None,
+        }
+        if profile and profile.merged_into_id and profile.merged_into_id != profile.workspace_id:
+            target = target_profiles.get(profile.merged_into_id)
+            place["merged_into"] = str(profile.merged_into_id)
+            place["merged_into_kind"] = target.kind if target and not target.merged_into_id else None
+            place["merged_into_name"] = target_names.get(profile.merged_into_id)
+        program = programs.get(project_id)
+        if program:
+            place["program_status"] = program.status
+            place["program_code"] = program.code
+        place["in_portfolio"] = rules.in_portfolio(place["kind"], place["merged_into_kind"])
+        place["mode"] = rules.resolve_mode(profile.work_gate if profile else None, default)
+        places[(workspace_id, project_id)] = place
+    return places
+
+
+def _pmo_needs(items):
+    """{issue id: {"needs": [{code, text}...], "cycle_end": date|None}} for the items that are
+    active work — started, or in a running or upcoming cycle (guide.is_committed). Items that are
+    not active work yet, and workspaces where the gate is off, have nothing to ask for."""
+    if not items:
+        return {}
+    cycles = _live_cycles([i.id for i in items])
+    active = [i for i in items if i.state.group == rules.STARTED or i.id in cycles]
+    if not active:
+        return {}
+    owners = _owner_counts([i.id for i in active])
+    places = _places(active)
+    found = {}
+    for issue in active:
+        place = places[(issue.workspace_id, issue.project_id)]
+        if place["mode"] == "off":
+            continue
+        cycle = cycles.get(issue.id)
+        count = owners.get(issue.id, 0)
+        codes = rules.gate_violations(count, bool(issue.target_date), place, rules.CYCLE if cycle else rules.START)
+        needs = []
+        for code in codes:
+            need = {"code": code, "text": rules.describe(code, count, place)}
+            if code == rules.MANY_ASSIGNEES:
+                need["count"] = count
+            needs.append(need)
+        found[issue.id] = {"needs": needs, "cycle_end": guide.cycle_last_day(cycle)}
+    return found
+
+
 class MyBacklogEndpoint(BaseAPIView):
     """The signed-in user's scored backlog and RPG stats.
 
@@ -295,11 +429,14 @@ class MyBacklogEndpoint(BaseAPIView):
 
         open_items = [i for i in mine if i.state and i.state.group in OPEN]
         choices = _timebox_choices({i.project.estimate_id for i in open_items if i.project.estimate_id})
+        # guidance is a hint on the board: if working it out fails, the board still loads
+        needs = guide.safely(_pmo_needs, open_items) or {}
 
         quests = []
         for i in open_items:
             hours = _hours(i)
             late = (today - i.target_date).days if i.target_date else None
+            pmo = needs.get(i.id) or {}
             quests.append({
                 "id": str(i.id),
                 "ref": f"{i.project.identifier}-{i.sequence_id}",
@@ -316,6 +453,10 @@ class MyBacklogEndpoint(BaseAPIView):
                 "reward_xp": _xp_points(i.priority or "none", hours),
                 "score": _score(i, today),
                 "url": f"/{i.workspace.slug}/projects/{i.project_id}/issues/{i.id}",
+                # what the PMO still needs before this counts as active work (empty when nothing)
+                "pmo_needs": pmo.get("needs", []),
+                # the last day of its running cycle, offered as a due date ("End of cycle")
+                "cycle_end": pmo["cycle_end"].isoformat() if pmo.get("cycle_end") else None,
             })
         # Deep backlogs produce ties at the overdue cap, which would make the top of
         # the list arbitrary. Break ties toward quick wins: smaller estimates first,
@@ -579,5 +720,40 @@ class CompleteQuestEndpoint(BaseAPIView):
                 "reward_xp": _xp_points(issue.priority or "none", _hours(issue))
                 + (_block_xp(block.minutes) if block else 0),
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SetQuestDueEndpoint(BaseAPIView):
+    """Give an item a due date with one click from the Quest Board: {"date": "YYYY-MM-DD"}.
+
+    "No due date" is the gap people meet most often once they start work (audit §6.2: active work
+    needs an explicit due date), and the board is where they pick work up, so the fix sits on the
+    chip that names the gap. Anyone who may edit the item's work may set it — an active project
+    member, not a guest, as for the guide's own "Due Friday" button — and it is written exactly as
+    that button writes it (guide._set_due), so the item's history shows who set it.
+    """
+
+    def post(self, request, issue_id):
+        issue = Issue.issue_objects.filter(id=issue_id).select_related("project", "workspace").first()
+        if not issue:
+            return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+        if not gate.is_member(request.user.id, issue.project_id):
+            return Response(
+                {"error": "You need to be a member of this project to change its work."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        raw = request.data.get("date") if isinstance(request.data, dict) else None
+        try:
+            if not isinstance(raw, str) or len(raw) != 10:  # YYYY-MM-DD only, as the board sends it
+                raise ValueError(raw)
+            day = datetime.date.fromisoformat(raw)
+        except ValueError:
+            return Response({"error": "Pick a date, like 2027-01-29."}, status=status.HTTP_400_BAD_REQUEST)
+        if issue.start_date and day < issue.start_date:
+            return Response({"error": "That's before the item's start date."}, status=status.HTTP_400_BAD_REQUEST)
+        guide._set_due(issue, day, request.user.id)
+        return Response(
+            {"ok": True, "due": day.isoformat(), "message": f"{gate.ref(issue)} is due {day:%a %d %b}."},
             status=status.HTTP_200_OK,
         )

@@ -4,7 +4,8 @@
 # Usage (invoked by the dashboard admin API):
 #   python manage.py pmo_create --kind project|cycle|work_item --payload '<json>'
 #
-# project    { workspace, name, identifier?, description?, lead?, owner? }
+# project    { workspace, name, identifier?, description?, lead?, owner?,
+#              kind?, start_date?, target_date?, deliverable? }
 # cycle      { workspace, project_id, name, start_date, end_date, description? }
 # work_item  { workspace, project_id, name, description?, assignees?[], priority?,
 #              start_date?, target_date?, estimate_hours?, cycle_id? }
@@ -12,6 +13,15 @@
 # Newly created projects are seeded with the "Hours" estimate system, because this
 # fork requires a time allocation before an item may enter an In Progress state —
 # without it, nothing in a new project could ever be started.
+#
+# Fork addition (PMO hierarchy): a project can be classified at birth. kind is "project" (finite:
+# a start, an end and a deliverable) or "ops" (a recurring desk, kept out of completion %), and it
+# is stored as the project's ProjectProfile (plane/db/models/pmo.py) in the same step, so the
+# dashboard's create_project places new work in the hierarchy the moment it exists instead of
+# leaving it for a weekly clean-up. Without kind the project is left unclassified, and the PMO
+# guide asks its creator what it is; with kind "project" and something still missing (an owner,
+# dates, the deliverable), the guide asks for that instead. The JSON output only gains keys.
+import datetime
 import json
 
 from django.core.management.base import BaseCommand, CommandError
@@ -111,15 +121,46 @@ class Command(BaseCommand):
         project.save(update_fields=["estimate"])
         return estimate
 
+    def _pmo_profile_fields(self, p):
+        """The PMO classification in the payload, checked before anything is created: (kind, fields)."""
+        from plane.db.models import ProjectKind
+
+        kind = (p.get("kind") or "").strip().lower() or None
+        given = [key for key in ("start_date", "target_date", "deliverable") if p.get(key)]
+        if kind is None:
+            if given:
+                raise CommandError(
+                    f"{', '.join(given)} belong to a classified project: add kind 'project' (finite) or 'ops' (a "
+                    "recurring desk)"
+                )
+            return None, {}
+        if kind not in ProjectKind.values:
+            raise CommandError(
+                f"kind '{kind}' isn't one the PMO knows: use 'project' (finite: a start, an end and a deliverable) "
+                "or 'ops' (recurring work that is never done). An admin folder isn't a project: don't create one."
+            )
+        fields = {"deliverable": str(p.get("deliverable") or "").strip()[:2000]}
+        for key in ("start_date", "target_date"):
+            value = p.get(key)
+            try:
+                fields[key] = datetime.date.fromisoformat(str(value)) if value else None
+            except ValueError:
+                raise CommandError(f"{key} should be a date like 2027-01-04, not '{value}'")
+        if fields["start_date"] and fields["target_date"] and fields["start_date"] > fields["target_date"]:
+            raise CommandError("start_date cannot be after target_date")
+        return kind, fields
+
     # -------------------------------------------------------------------- kinds
     def _project(self, p):
-        from plane.db.models import Project, ProjectMember, State
+        from plane.db.models import Project, ProjectMember, ProjectProfile, State
         from plane.db.models.state import DEFAULT_STATES
+        from plane.pmo import gate, guide
 
         workspace = self._workspace(p["workspace"])
         name = (p.get("name") or "").strip()
         if not name:
             raise CommandError("name required")
+        pmo_kind, pmo_fields = self._pmo_profile_fields(p)
 
         identifier = (p.get("identifier") or "").strip().upper()
         if not identifier:
@@ -136,14 +177,20 @@ class Command(BaseCommand):
         owner = self._actor(workspace, p.get("owner"))
         lead = self._actor(workspace, p["lead"]) if p.get("lead") else None
 
-        project = Project.objects.create(
-            name=name,
-            description=p.get("description", ""),
-            identifier=identifier,
-            workspace=workspace,
-            project_lead=lead,
-            created_by=owner,
-        )
+        # Created as the owner, so the PMO guide knows whom to ask about anything still missing.
+        with guide.acting_as(owner.id):
+            project = Project.objects.create(
+                name=name,
+                description=p.get("description", ""),
+                identifier=identifier,
+                workspace=workspace,
+                project_lead=lead,
+                created_by=owner,
+            )
+        profile = None
+        if pmo_kind:
+            profile = ProjectProfile(project=project, kind=pmo_kind, **pmo_fields)
+            profile.save(created_by_id=owner.id)
 
         # Plane seeds these on create; replicate faithfully.
         State.objects.bulk_create(
@@ -166,6 +213,11 @@ class Command(BaseCommand):
             ProjectMember.objects.create(project=project, member=lead, role=20)
         self._seed_hours_estimate(project)
 
+        needs = guide.setup_gaps(project, profile) if profile else ["a kind (finite project or ops desk)"]
+        if profile and needs and guide.guidance_enabled() and gate.place_context(workspace.id)["mode"] != "off":
+            # ask now, while whoever created it still remembers the answers
+            guide.safely(guide.raise_project_setup, project, lead.id if lead else owner.id)
+
         return {
             "ok": True,
             "kind": "project",
@@ -176,6 +228,12 @@ class Command(BaseCommand):
             "lead": lead.display_name if lead else None,
             "states_seeded": len(DEFAULT_STATES),
             "estimate": "Hours",
+            # Fork addition: where it sits in the PMO hierarchy, and what the guide will still ask for
+            "project_kind": pmo_kind,
+            "start_date": pmo_fields.get("start_date").isoformat() if pmo_fields.get("start_date") else None,
+            "target_date": pmo_fields.get("target_date").isoformat() if pmo_fields.get("target_date") else None,
+            "deliverable": pmo_fields.get("deliverable") or None,
+            "pmo_needs": needs,
             "at": timezone.now().isoformat(),
         }
 

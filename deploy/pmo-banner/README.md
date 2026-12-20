@@ -66,3 +66,100 @@ API change — rebuild **only** the Python services, never bare `docker compose 
 - Dismissal records the revision dismissed. Bumping `revision` (the "re-show"
   toggle when editing) brings a corrected announcement back for people who had
   dismissed it; a silent edit does not.
+
+## Guide cards
+
+The same script also carries the PMO guide: small cards, bottom-right, that ask a
+person for the one thing the PMO still needs ("Who owns ACM-12?", "When is this
+due?") with a button that does it. They exist because Plane's own UI shows only a
+generic toast when the server refuses something, so a plain-language explanation
+can only reach people this way. Everything here is additive: the announcement
+banner, its endpoints and the nginx injection above are unchanged.
+
+| Piece | Where |
+|---|---|
+| Rules and nudge lifecycle | `apps/api/plane/pmo/guide.py` (`open_nudges`, `act`, `dismiss`, `serialize`) |
+| Nudge API | `apps/api/plane/app/{views,urls}/pmo_guide.py` |
+| Cards | `banner.js`, the "Guide cards" module (a second shadow host, `#pmo-guide-host`) |
+| Quest Board chips | `quest/index.html` + `apps/api/plane/app/views/backlog.py` |
+| Browser smoke tests | `smoke/guide-cards.smoke.js`, `smoke/quest-chips.smoke.js` (Node + Playwright, no server needed) |
+
+### Endpoints
+
+All use the session cookie, like the announcement endpoints. A person only ever
+sees and acts on their **own** nudges; anyone else's id answers 404.
+
+    GET  /api/pmo/nudges/[?workspace=<slug>]
+         → 200 {"nudges": [nudge…], "open": <total open>, "poll_seconds": 30}
+    POST /api/pmo/nudges/<id>/act/      {"action": "<button id>", "value": …}
+         → 200 {"ok": true, "message": "ACM-12 is yours."}
+         → 400 / 403 / 409 {"error": "<plain sentence>"}
+    POST /api/pmo/nudges/<id>/dismiss/  {}
+         → 200 {"ok": true, "message": "Okay — the PMO will ask again in a few days."}
+    POST /api/my-backlog/<issue id>/due/ {"date": "YYYY-MM-DD"}
+         → 200 {"ok": true, "due": "2027-01-29", "message": "ACM-12 is due Fri 29 Jan."}
+
+A nudge is `{id, kind, level: "action"|"info", title, message, url, actions:
+[{id, label, value?, url?}], created_at, seen}`. Listing marks the returned nudges
+seen. Action-level nudges come before notices; the list holds at most 20, and
+`open` is the full count.
+
+- **409** means the card is out of date: the gap was fixed elsewhere, or the option
+  on the button is no longer offered. Nothing is written; the next poll drops or
+  redraws the card.
+- **403** means the person can no longer do that (left the project, not a manager).
+- Writes accept `application/json` only (415 otherwise). That is the CSRF guard: a
+  cross-site HTML form cannot send JSON, even with an empty body.
+- `act` and `dismiss` are throttled to 60 a minute per person (429, which the
+  card shows as "That's a lot of clicks at once…").
+- The due endpoint needs an active project member (role ≥ 15); guests and people
+  who left get 403. It records an activity entry exactly like the guide's own
+  "set due" button.
+
+The Quest Board's `GET /api/my-backlog/` now also returns, per active quest,
+`"pmo_needs": [{"code", "text"}]` and `"cycle_end"`. Codes the board draws as chips:
+`no_due_date` ("No due date" + Today / Tomorrow / Friday / End of cycle),
+`many_assignees` ("2 owners — keep one", links to the item), `not_in_portfolio`
+(quiet, informational). Any other code is shown as its text, quietly. Needs are
+computed in bulk (a fixed number of queries whatever the board size) and a failure
+there never stops the board loading.
+
+### Polling budget
+
+- One request per visible tab every `poll_seconds` (30s), plus one ~4s after an
+  in-app navigation (at most one per 5s). Hidden tabs do not poll; a tab that comes
+  back to the foreground polls straight away if a poll is due.
+- A steady-state poll is **2 queries** (list + count). Each open nudge is
+  re-checked against the live data at most once a minute, or at once if its item
+  or project changed since; at most 10 re-checks per poll, oldest first. The worst
+  case (10 stale nudges about ownership) is about 110 queries, once.
+- Errors back off by doubling, up to 10 minutes. 401/403 stops polling (signed
+  out). **404 stops polling too**, so `banner.js` can ship before the API does.
+
+### Rollback
+
+- **Cards only:** redeploy the previous `banner.js` with the same `scp` line as
+  above. No rebuild, no restart; the old script never calls `/api/pmo/`.
+- **Quiet the guide but keep the cards:** set `PMO_GUIDE_ENABLED=0` for the API
+  services and restart them. No new nudges are raised, and the list returns only
+  the explanations of refusals the gate enforces, so a refused save still says why.
+- **API:** the endpoints are additive and nothing else calls them; the image
+  rollback tag from "Deploying a change" covers them. There are no new tables for
+  this step.
+
+### Design notes (cards)
+
+- Built with `createElement` + `textContent` only; no `innerHTML`, no external
+  dependencies. Button URLs are followed only when they are same-origin paths
+  (`/…`, not `//…`); otherwise the card falls back to the nudge's own link, or none.
+- At most 3 cards show, with an "N more" toggle. Notices ("info") are quiet and fold
+  to their title after 8s. A card is never redrawn while someone is using it
+  (button pending, form open, or focus inside).
+- Keyboard: every control is a real `<button>`/`<input>`; Escape closes an open form
+  (focus returns to its button), then minimizes the stack to a "PMO · N things to
+  look at" pill. New cards are announced through a polite `aria-live` region, once
+  per tab session.
+- "Add dates and deliverable" (`set_project_setup`) opens an inline form: start
+  date, end date, deliverable. The end date may not be before the start.
+- Follows Plane's light/dark theme (`data-theme` on `<html>`, else the system
+  setting), and animation is only used when `prefers-reduced-motion` allows it.

@@ -1,0 +1,97 @@
+{
+  "_about": "A complete, generic PMO hierarchy plan. Copy it OUTSIDE the repository, replace the workspaces, projects, items and people with real ones, then dry-run it: python manage.py pmo_hierarchy apply plan.json --actor you@example.com. Nothing is saved until you add --commit. Keys that start with _ are notes for people and are ignored. The schema is in deploy/pmo-hierarchy/README.md.",
+
+  "portfolios": [
+    {
+      "workspace": "acme",
+      "kind": "portfolio",
+      "status": "active",
+      "owner": "lead@example.com",
+      "work_gate": "guide",
+      "notes": "One Portfolio per client: everything delivered for Acme lives here.",
+      "_why": "The client's canonical workspace."
+    },
+    {
+      "workspace": "acme-co",
+      "merged_into": "acme",
+      "notes": "A second spelling of Acme, folded into it. Plane can't move projects between workspaces, so the fold is logical: rollups and the entry gate treat it as Acme from today.",
+      "_why": "Duplicate portfolio (audit section 2)."
+    },
+    {
+      "workspace": "alex",
+      "kind": "personal",
+      "notes": "Alex's scratchpad: private drafts only, never shared deliverables.",
+      "_why": "Named after a person. Anything shared in here moves to its client's Portfolio."
+    }
+  ],
+
+  "projects": [
+    {
+      "workspace": "acme",
+      "project": "WEB",
+      "kind": "project",
+      "lead": "lead@example.com",
+      "start_date": "2027-01-04",
+      "target_date": "2027-03-26",
+      "deliverable": "The new booking site is live and has taken a real booking."
+    },
+    {
+      "workspace": "acme",
+      "project": "GMB",
+      "kind": "project",
+      "lead": "growth@example.com",
+      "start_date": "2027-01-04",
+      "target_date": "2027-03-26",
+      "deliverable": "Every listing shows the Book button and it lands on the new site."
+    },
+    {
+      "workspace": "acme",
+      "project": "OPS",
+      "kind": "ops",
+      "lead": "ops@example.com",
+      "_why": "The weekly content desk recurs and is never done, so it stays out of completion %."
+    },
+    {
+      "workspace": "acme",
+      "project": "ADMIN",
+      "kind": "folder",
+      "_why": "Invoices and reports: an admin bucket, not a deliverable. Archiving is refused while it still holds open items; move or close them first, or add \"force\": true."
+    }
+  ],
+
+  "programs": [
+    {
+      "workspace": "acme",
+      "code": "AC",
+      "name": "Acme booking launch",
+      "outcome": "Guests can book Acme directly, from the site and from every listing.",
+      "outcome_metric": "First real booking confirmed through the site and through a listing.",
+      "owner": "lead@example.com",
+      "start_date": "2027-01-04",
+      "target_date": "2027-03-26",
+      "cycle_days": 14,
+      "lead_project": "WEB",
+      "projects": ["WEB", "GMB"],
+      "anchor": { "create": { "title": "All booking channels live: first real booking confirmed" } },
+      "cycle": { "start": "2027-01-04", "end": "2027-01-17" },
+      "prefix_names": true,
+      "milestones": [{ "blocked": "GMB-2", "by": "WEB-3", "_why": "The listing's Book button needs the site's booking URL." }]
+    }
+  ],
+
+  "teams": [
+    { "name": "Engineering", "lead": "eng@example.com", "members": ["dev1@example.com", "dev2@example.com"] },
+    { "name": "Design/Brand", "lead": "design@example.com", "members": ["designer@example.com"] },
+    { "name": "Content/Community", "lead": "content@example.com", "members": ["writer@example.com"] },
+    { "name": "Growth/Outreach", "lead": "growth@example.com", "members": ["outreach@example.com"] },
+    { "name": "Operations", "lead": "ops@example.com", "members": ["lead@example.com"] }
+  ],
+
+  "decisions": [
+    {
+      "workspace": "acme",
+      "kind": "reviewed",
+      "note": "Hierarchy plan applied: first Portfolio Review on the new structure."
+    }
+  ]
+}

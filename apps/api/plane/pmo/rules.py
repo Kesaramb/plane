@@ -182,6 +182,30 @@ def in_portfolio(workspace_kind, merged_into_kind=None):
 # ---------------------------------------------------------------------------------------
 # Dates offered as one-click fixes
 # ---------------------------------------------------------------------------------------
+def zone_name(project_tz=None, default=None):
+    """The timezone whose calendar decides "today" for a project.
+
+    A project's own timezone wins. Plane leaves new projects (and every cycle) at "UTC", which
+    says nothing about where the team works, so "UTC" or blank falls back to the PMO's calendar
+    (settings.PMO_TIME_ZONE), then to UTC.
+    """
+    if project_tz and project_tz != "UTC":
+        return project_tz
+    return default or "UTC"
+
+
+def local_today(tz_name=None, now=None):
+    """Today's date on the given timezone's calendar (unknown names fall back to UTC)."""
+    import zoneinfo
+
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        zone = zoneinfo.ZoneInfo(tz_name or "UTC")
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        zone = datetime.timezone.utc
+    return now.astimezone(zone).date()
+
+
 def next_friday(today):
     """This week's Friday, or next week's when today is already Friday or the weekend."""
     days = (4 - today.weekday()) % 7

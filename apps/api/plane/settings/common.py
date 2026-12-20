@@ -494,3 +494,7 @@ PMO_GUIDE_DELAY_SECONDS = int(os.environ.get("PMO_GUIDE_DELAY_SECONDS", "3"))
 PMO_TEAMS_WORKSPACE = os.environ.get("PMO_TEAMS_WORKSPACE", "pmo")
 # Optional: the account shown as the sender of PMO messages in the Plane inbox.
 PMO_GUIDE_SENDER_EMAIL = os.environ.get("PMO_GUIDE_SENDER_EMAIL", "")
+# The PMO's calendar: which day "today" is for due dates, overdue checks and "Due today" buttons
+# when a project has no timezone of its own (Plane's default "UTC"). Any IANA name, e.g.
+# "Asia/Kolkata". The server clock stays UTC; only the PMO's idea of the date follows this.
+PMO_TIME_ZONE = os.environ.get("PMO_TIME_ZONE", "UTC")

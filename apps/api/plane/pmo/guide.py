@@ -33,6 +33,8 @@ from django.utils import timezone
 
 from plane.db.models import (
     Cycle,
+    Decision,
+    DecisionKind,
     Issue,
     IssueAssignee,
     Notification,
@@ -40,7 +42,9 @@ from plane.db.models import (
     NudgeLevel,
     PortfolioKind,
     PortfolioProfile,
+    PortfolioStatus,
     Program,
+    ProgramStatus,
     Project,
     ProjectKind,
     ProjectMember,
@@ -720,6 +724,22 @@ def _resolve_workspace_classified(nudge):
     return nudge.workspace_id is None or PortfolioProfile.objects.filter(workspace_id=nudge.workspace_id).exists()
 
 
+def _steward_quiet(workspace_id):
+    """Where the daily steward says nothing (steward.Steward.excluded): the workspace's gate is off,
+    or it is a template, or a killed or archived portfolio. What the steward asked there earlier
+    settles too, so no card outlives the PMO going quiet."""
+    profile = PortfolioProfile.objects.filter(workspace_id=workspace_id).values("work_gate", "kind", "status").first()
+    if rules.resolve_mode(profile["work_gate"] if profile else None, gate.default_mode()) == "off":
+        return True
+    return bool(
+        profile
+        and (
+            profile["kind"] == PortfolioKind.TEMPLATE
+            or profile["status"] in (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
+        )
+    )
+
+
 def _resolve_silent(nudge):
     issue = Issue.issue_objects.filter(id=nudge.issue_id).select_related("state").first()
     return (
@@ -727,40 +747,118 @@ def _resolve_silent(nudge):
         or not issue.state
         or issue.state.group != rules.STARTED
         or issue.updated_at > nudge.created_at
+        or _steward_quiet(issue.workspace_id)
     )
 
 
 def _resolve_overdue(nudge):
-    issue = Issue.issue_objects.filter(id=nudge.issue_id).select_related("state").first()
-    return (
+    issue = Issue.issue_objects.filter(id=nudge.issue_id).select_related("project", "workspace", "state").first()
+    if (
         issue is None
         or not issue.state
         or issue.state.group not in rules.OPEN_GROUPS
         or not issue.target_date
         or issue.target_date >= _today()
-    )
+        or _steward_quiet(issue.workspace_id)
+    ):
+        return True
+    from . import steward
+
+    # still overdue: yesterday's "Today" button is today's overdue date, so keep the choices current
+    steward.refresh_overdue(nudge, issue)
+    return False
 
 
 def _resolve_program(nudge):
-    from .hierarchy import program_facts
+    """An active program still has something for the Program Sync to settle (steward.program_gaps:
+    its structure, its anchor, and whether its projects share one cycle)."""
+    from . import steward
 
-    program = Program.objects.filter(id=nudge.program_id, status="active").first()
-    return program is None or not rules.program_problems(program_facts(program))
+    program = (
+        Program.objects.filter(id=nudge.program_id, status=ProgramStatus.ACTIVE)
+        .select_related("workspace", "lead_project", "lead_project__workspace")
+        .first()
+    )
+    if program is None or _steward_quiet(program.workspace_id):
+        return True
+    problems, plan = steward.program_gaps(program)
+    if not problems:
+        return True
+    # still open: keep the wording and the sync button in step with what is left
+    steward.raise_program(program, nudge.user_id, problems, plan, respect_snooze=False)
+    return False
 
 
 def _resolve_portfolio(nudge):
     profile = PortfolioProfile.objects.filter(workspace_id=nudge.workspace_id).first()
-    return profile is None or profile.kind != PortfolioKind.PORTFOLIO or profile.merged_into_id or profile.owner_id
+    return bool(
+        profile is None
+        or profile.kind != PortfolioKind.PORTFOLIO
+        or profile.merged_into_id
+        or profile.owner_id
+        or profile.status in (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
+        or _steward_quiet(nudge.workspace_id)
+    )
 
 
 def _resolve_duplicates(nudge):
-    ids = [a.get("value") for a in nudge.actions if a.get("id") == "merge_into"]
-    ids = [i for i in ids if i] + ([str(nudge.workspace_id)] if nudge.workspace_id else [])
+    """A duplicates nudge asks whether to fold nudge.workspace into one of the Portfolios in its
+    merge_into buttons (steward.raise_duplicates). Settled when that workspace was folded, closed
+    or set aside as a template; when an admin said it is a different client from every one of
+    them; or when everyone involved is classified and at most one standing Portfolio is left."""
+    targets = [
+        str(a.get("value"))
+        for a in nudge.actions
+        if isinstance(a, dict) and a.get("id") == "merge_into" and a.get("value")
+    ]
+    if nudge.workspace_id:
+        if not Workspace.objects.filter(id=nudge.workspace_id).exists():
+            return True
+        fold = PortfolioProfile.objects.filter(workspace_id=nudge.workspace_id).first()
+        if fold and (
+            (fold.merged_into_id and fold.merged_into_id != fold.workspace_id)
+            or fold.status in (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
+            or fold.kind == PortfolioKind.TEMPLATE
+        ):
+            return True
+        if targets:
+            from .steward import distinct_pairs
+
+            pairs = distinct_pairs([nudge.workspace_id])
+            if all(frozenset((str(nudge.workspace_id), t)) in pairs for t in targets):
+                return True
+    ids = targets + ([str(nudge.workspace_id)] if nudge.workspace_id else [])
     profiles = list(PortfolioProfile.objects.filter(workspace_id__in=ids))
     if len(profiles) < len(set(ids)):
         return False
-    standing = [p for p in profiles if p.kind == PortfolioKind.PORTFOLIO and not p.merged_into_id]
+    standing = [
+        p
+        for p in profiles
+        if p.kind == PortfolioKind.PORTFOLIO
+        and not p.merged_into_id
+        and p.status not in (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
+    ]
     return len(standing) <= 1
+
+
+def _resolve_review(nudge):
+    """The weekly review the nudge asked for has happened (any Decision counts as a review), or
+    there is nothing left to review: the program isn't active, or the workspace isn't a standing
+    Portfolio any more."""
+    from .steward import review_due
+
+    if nudge.program_id:
+        program = Program.objects.filter(id=nudge.program_id, status=ProgramStatus.ACTIVE).first()
+        return program is None or not review_due(program.last_reviewed_at) or _steward_quiet(program.workspace_id)
+    profile = PortfolioProfile.objects.filter(workspace_id=nudge.workspace_id).first()
+    return bool(
+        profile is None
+        or profile.kind != PortfolioKind.PORTFOLIO
+        or (profile.merged_into_id and profile.merged_into_id != profile.workspace_id)
+        or profile.status in (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
+        or not review_due(profile.last_reviewed_at)
+        or _steward_quiet(nudge.workspace_id)
+    )
 
 
 def _resolve_after(ttl):
@@ -786,6 +884,7 @@ RESOLVERS = {
     "program": _resolve_program,
     "portfolio": _resolve_portfolio,
     "duplicates": _resolve_duplicates,
+    "review": _resolve_review,
 }
 
 
@@ -799,16 +898,56 @@ def refresh(nudge):
     return False
 
 
-def open_nudges(user):
-    """The person's open nudges, each checked against live data first. (shown, total_open)"""
-    shown = []
-    for nudge in Nudge.objects.filter(user=user, resolved_at__isnull=True, dismissed_at__isnull=True).order_by(
-        "-created_at"
-    ):
-        if not refresh(nudge):
-            shown.append(Nudge.objects.get(pk=nudge.pk))
-    shown.sort(key=lambda n: (n.level != NudgeLevel.ACTION, -n.created_at.timestamp()))
-    return shown[:LIST_LIMIT], len(shown)
+# The banner polls the list every ~30 seconds from every open tab, and checking one gate nudge
+# against live data costs a dozen queries. So on that path (throttle=True) a nudge is re-checked at
+# most once a minute — or straight away when the item or project it is about has changed since it
+# was last checked, so a gap fixed in Plane's own UI still leaves the cards on the next poll. A
+# nudge's updated_at is when it was last checked (raise_nudge also bumps it when it rewrites the
+# wording).
+RECHECK_AFTER = datetime.timedelta(seconds=60)
+# At most this many re-checks in one poll, least recently checked first; the rest wait their turn,
+# so someone with a long list of open nudges never gets one slow request.
+RECHECK_BATCH = 10
+
+
+def _open_rows(user, workspace_slug=None, kinds=None):
+    rows = Nudge.objects.filter(user=user, resolved_at__isnull=True, dismissed_at__isnull=True)
+    if workspace_slug:
+        rows = rows.filter(workspace__slug=workspace_slug)
+    if kinds is not None:
+        rows = rows.filter(kind__in=list(kinds))
+    return rows
+
+
+def open_nudges(user, workspace_slug=None, kinds=None, throttle=False):
+    """The person's open nudges, re-checked against live data first.
+
+    Returns (shown, total_open): at most LIST_LIMIT nudges, the ones that need a decision first,
+    newest first within each level. workspace_slug narrows to one workspace; kinds to some kinds.
+    Every open nudge is checked first, unless throttle=True (the banner's poll): then only the ones
+    due a check, at most RECHECK_BATCH of them, and the steady state is two or three queries
+    whatever the number of open nudges.
+    """
+    from django.db.models import Case, F, IntegerField, When
+
+    rows = _open_rows(user, workspace_slug, kinds)
+    if throttle:
+        due = rows.filter(
+            Q(updated_at__lte=timezone.now() - RECHECK_AFTER)
+            | Q(issue__updated_at__gt=F("updated_at"))
+            | Q(project__updated_at__gt=F("updated_at"))
+        ).order_by("updated_at")[:RECHECK_BATCH]
+    else:
+        due = rows.order_by("updated_at")
+    still_open = [nudge.pk for nudge in due if not refresh(nudge)]
+    if still_open:
+        Nudge.objects.filter(pk__in=still_open).update(updated_at=timezone.now())
+    ranked = rows.annotate(
+        rank=Case(When(level=NudgeLevel.ACTION, then=0), default=1, output_field=IntegerField())
+    ).order_by("rank", "-created_at")
+    shown = list(ranked[:LIST_LIMIT])
+    total = len(shown) if len(shown) < LIST_LIMIT else rows.count()
+    return shown, total
 
 
 def serialize(nudge):
@@ -994,15 +1133,90 @@ def _act_merge_into(nudge, user, value):
 
 
 def _act_sync_cycle(nudge, user, value):
-    from .hierarchy import sync_program_cycles
+    from .hierarchy import sync_program
 
     program = Program.objects.filter(id=nudge.program_id).first()
     if not program:
         raise ActionError("That program no longer exists.", 404)
     if program.owner_id != user.id and not is_instance_admin(user.id):
         raise ActionError("Only the Program Lead or an admin can do this.", 403)
-    created = sync_program_cycles(program, actor_id=user.id)
-    return f"Created {len(created)} cycle{'s' if len(created) != 1 else ''}." if created else "Already in sync."
+    result = sync_program(program, actor_id=user.id)
+    created = result["created"]
+    said = f"Created {len(created)} cycle{'s' if len(created) != 1 else ''}." if created else "Already in sync."
+    # a cycle that couldn't be added (overlapping dates, no one to own it) is said, not swallowed
+    blocked = [row["reason"] for row in result["conflicts"] + result["skipped"]]
+    if blocked:
+        said = " ".join(([said] if created else []) + blocked)
+    return said
+
+
+def _act_mark_reviewed(nudge, user, value):
+    """The "Reviewed, no change" button on a stale weekly review. Recorded as a Decision like any
+    other, with the same permissions as the review endpoints (plane/pmo/decisions.py), so next week
+    can see it happened."""
+    from . import decisions, hierarchy
+
+    if nudge.program_id:
+        data = {"program": str(nudge.program_id), "kind": DecisionKind.REVIEWED.value}
+    else:
+        slug = Workspace.objects.filter(id=nudge.workspace_id).values_list("slug", flat=True).first()
+        if not slug:
+            raise ActionError("That workspace no longer exists.", 404)
+        data = {"workspace": slug, "kind": DecisionKind.REVIEWED.value}
+    try:
+        _, message = decisions.record(user, data, hierarchy.scope_for(user))
+    except decisions.DecisionError as error:
+        raise ActionError(error.message, error.status)
+    return message
+
+
+def _act_set_portfolio_owner(nudge, user, value):
+    """Name the Portfolio's owner in leadership: the person pressing ("I do"), or one of the
+    workspace admins the card offered."""
+    from . import decisions
+
+    offered = {
+        str(a.get("value"))
+        for a in nudge.actions
+        if isinstance(a, dict) and a.get("id") == "set_portfolio_owner" and a.get("value")
+    }
+    if str(value) not in offered:
+        raise ActionError("That isn't one of this nudge's options.")
+    profile = PortfolioProfile.objects.select_for_update().filter(workspace_id=nudge.workspace_id).first()
+    if profile is None or profile.kind != PortfolioKind.PORTFOLIO:
+        raise ActionError("That workspace isn't a Portfolio any more.", 409)
+    if not decisions.can_decide_portfolio(user, nudge.workspace_id, profile):
+        raise ActionError("Only a workspace admin or a PMO admin can name the owner.", 403)
+    owner = User.objects.filter(id=value, is_active=True).first()
+    if owner is None:
+        raise ActionError("That person can't own it: their account isn't active.", 409)
+    profile.owner = owner
+    profile.save(update_fields=["owner", "updated_at"])
+    name = Workspace.objects.filter(id=nudge.workspace_id).values_list("name", flat=True).first() or "it"
+    return f"You own {name}." if owner.id == user.id else f"{display(owner.id)} owns {name}."
+
+
+def _act_not_duplicates(nudge, user, value):
+    """The "Different clients" button on a duplicates nudge. Kept as a Decision on the workspace,
+    so the PMO doesn't suggest the merge again and the review can see who said so."""
+    if not is_instance_admin(user.id):
+        raise ActionError("Only a PMO admin can settle this.", 403)
+    targets = [
+        str(a.get("value"))
+        for a in nudge.actions
+        if isinstance(a, dict) and a.get("id") == "merge_into" and a.get("value")
+    ]
+    if not targets or not nudge.workspace_id:
+        raise ActionError("That option isn't available any more.", 409)
+    names = list(Workspace.objects.filter(id__in=targets).values_list("name", flat=True))
+    Decision.objects.create(
+        workspace_id=nudge.workspace_id,
+        kind=DecisionKind.REVIEWED,
+        note=f"Not the same client as {rules.join_words(sorted(names))}.",
+        changes={"distinct_from": [[], targets]},
+        decided_by=user,
+    )
+    return "Noted: they're different clients, and the PMO won't suggest merging them again."
 
 
 ACTIONS = {
@@ -1017,11 +1231,19 @@ ACTIONS = {
     "set_workspace_kind": _act_set_workspace_kind,
     "merge_into": _act_merge_into,
     "sync_cycle": _act_sync_cycle,
+    "mark_reviewed": _act_mark_reviewed,
+    "set_portfolio_owner": _act_set_portfolio_owner,
+    "not_duplicates": _act_not_duplicates,
 }
 
 
 def act(nudge, user, action_id, value=None):
-    """Press a button on one of your own nudges. Returns a short confirmation."""
+    """Press a button on one of your own nudges. Returns a short confirmation.
+
+    The gap is checked against live data before anything is written: a card on screen can be a
+    poll old, and a button must never undo a fix someone has just made elsewhere — a due date
+    typed in Plane, an owner picked there. The change itself is all-or-nothing.
+    """
     if nudge.user_id != user.id:
         raise ActionError("Not your nudge.", 403)
     if not nudge.is_open:
@@ -1029,21 +1251,35 @@ def act(nudge, user, action_id, value=None):
     if action_id == "snooze":
         dismiss(nudge)
         return "Okay — the PMO will ask again in a few days."
-    offered = [a for a in nudge.actions if a.get("id") == action_id]
-    if not offered or action_id not in ACTIONS:
+    if action_id not in ACTIONS:
         raise ActionError("That isn't one of this nudge's options.")
+    if refresh(nudge):
+        raise ActionError("That's already been settled, so there's nothing left to do here.", 409)
+    nudge.refresh_from_db()  # the check may have rewritten its wording and buttons
+    offered = [a for a in nudge.actions if isinstance(a, dict) and a.get("id") == action_id]
+    if not offered:
+        if nudge.issue_id:
+            _issue_for(nudge, user.id)  # someone who can no longer change the item hears why (403)
+        raise ActionError("That option isn't available any more.", 409)
     # fixed choices must be one of the offered values; dates and forms are checked by the handler
     if action_id in ("keep_only", "set_project_kind", "set_workspace_kind", "merge_into"):
         if str(value) not in {str(a.get("value")) for a in offered}:
             raise ActionError("That isn't one of this nudge's options.")
-    result = ACTIONS[action_id](nudge, user, value)
+    with transaction.atomic():
+        result = ACTIONS[action_id](nudge, user, value)
     refresh(nudge)
     return result
 
 
 def dismiss(nudge):
+    """Snooze an open nudge ("Not now"). Returns False for one already settled, and leaves it
+    alone: a dismissed row is what raise_nudge reads as "snoozed", so marking a resolved nudge
+    dismissed would silence the next gap with the same key for days."""
+    if not nudge.is_open:
+        return False
     nudge.dismissed_at = timezone.now()
     nudge.save(update_fields=["dismissed_at", "updated_at"])
+    return True
 
 
 def mark_seen(nudges):
