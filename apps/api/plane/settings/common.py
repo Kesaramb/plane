@@ -295,6 +295,8 @@ CELERY_IMPORTS = (
     # no task registered under that name, and discards it. Silently: the API returns 200,
     # the announcement posts, and the email simply never goes out.
     "plane.bgtasks.announcement_email_task",
+    # PMO guide: nudges after work moves, and the daily steward pass. Same reason as above.
+    "plane.bgtasks.pmo_guide_task",
 )
 
 FILE_SIZE_LIMIT = int(os.environ.get("FILE_SIZE_LIMIT", 5242880))
@@ -476,3 +478,19 @@ if ENABLE_DRF_SPECTACULAR:
 # MongoDB Settings
 MONGO_DB_URL = os.environ.get("MONGO_DB_URL", False)
 MONGO_DB_DATABASE = os.environ.get("MONGO_DB_DATABASE", False)
+
+# Fork addition: the PMO's first principles (plane/pmo). See deploy/pmo-hierarchy/README.md.
+# "No Orphan Work" gate default for workspaces that don't set their own: off | guide | enforce.
+# guide refuses nothing; it fills safe gaps and asks for the rest at the moment work moves.
+PMO_WORK_GATE = os.environ.get("PMO_WORK_GATE", "guide")
+# Fill safe gaps automatically: the starter of an unowned item owns it; an undated item put in
+# a cycle is due on the cycle's last day.
+PMO_GUIDE_AUTOFIX = os.environ.get("PMO_GUIDE_AUTOFIX", "1") == "1"
+# Master switch for nudges (enforce refusals still apply when this is off).
+PMO_GUIDE_ENABLED = os.environ.get("PMO_GUIDE_ENABLED", "1") == "1"
+# Seconds after a write before the guide reads it (Plane writes assignees after the item).
+PMO_GUIDE_DELAY_SECONDS = int(os.environ.get("PMO_GUIDE_DELAY_SECONDS", "3"))
+# The workspace that holds the five functional Teams (audit §6.1).
+PMO_TEAMS_WORKSPACE = os.environ.get("PMO_TEAMS_WORKSPACE", "pmo")
+# Optional: the account shown as the sender of PMO messages in the Plane inbox.
+PMO_GUIDE_SENDER_EMAIL = os.environ.get("PMO_GUIDE_SENDER_EMAIL", "")

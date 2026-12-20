@@ -33,6 +33,8 @@ from plane.utils.content_validator import (
     validate_binary_data,
 )
 
+from plane.pmo.gate import guard_issue_write
+
 from .base import BaseSerializer
 from .cycle import CycleLiteSerializer, CycleSerializer
 from .module import ModuleLiteSerializer, ModuleSerializer
@@ -153,7 +155,10 @@ class IssueSerializer(BaseSerializer):
         # not surface the reason. Estimates stay optional; the manager dashboard
         # reports estimate coverage and falls back to hours assumed from priority.
 
-        return data
+        # Fork addition: the PMO's "No Orphan Work" gate (plane/pmo/gate.py). Last, so it sees
+        # the state and assignees Plane will actually save. Refuses only in workspaces that
+        # chose "enforce"; otherwise it just notes what changed for the guide.
+        return guard_issue_write(self, data, "assignees")
 
     def create(self, validated_data):
         assignees = validated_data.pop("assignees", None)

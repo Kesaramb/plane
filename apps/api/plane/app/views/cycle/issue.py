@@ -32,6 +32,8 @@ from plane.utils.issue_filters import issue_filters
 from plane.utils.order_queryset import order_issue_queryset
 from plane.utils.paginator import GroupedOffsetPaginator, SubGroupedOffsetPaginator
 from plane.app.permissions import allow_permission, ROLE
+from plane.pmo import guide as pmo_guide
+from plane.pmo.gate import guard_cycle_add
 from plane.utils.host import base_host
 from plane.utils.filters import ComplexFilterBackend
 from plane.utils.filters import IssueFilterSet
@@ -235,6 +237,14 @@ class CycleIssueViewSet(BaseViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Fork addition: the PMO's "No Orphan Work" gate (plane/pmo/gate.py). Checked before
+        # anything is written, so a refused batch adds nothing. Refuses only under "enforce".
+        refusal = guard_cycle_add(cycle, issues)
+        if refusal:
+            return Response({"error": refusal}, status=status.HTTP_400_BAD_REQUEST)
+        already_here = {str(x) for x in CycleIssue.objects.filter(cycle_id=cycle_id).values_list("issue_id", flat=True)}
+        entering = [str(i) for i in issues if str(i) not in already_here]
+
         # Get all CycleIssues already created
         cycle_issues = list(CycleIssue.objects.filter(~Q(cycle_id=cycle_id), issue_id__in=issues))
         existing_issues = [str(cycle_issue.issue_id) for cycle_issue in cycle_issues]
@@ -294,6 +304,9 @@ class CycleIssueViewSet(BaseViewSet):
             notification=True,
             origin=base_host(request=request, is_app=True),
         )
+        # Fork addition: the PMO guide dates undated items to the cycle's end and asks for
+        # whatever else they lack (bulk writes fire no signals, so it is told directly).
+        pmo_guide.later("items_entered_cycle", entering, str(cycle_id), str(request.user.id), False)
         return Response({"message": "success"}, status=status.HTTP_201_CREATED)
 
     @allow_permission([ROLE.ADMIN, ROLE.MEMBER])

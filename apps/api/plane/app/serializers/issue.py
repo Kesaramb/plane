@@ -12,6 +12,8 @@ from django.db import IntegrityError
 from rest_framework import serializers
 
 # Module imports
+from plane.pmo.gate import guard_issue_write
+
 from .base import BaseSerializer, DynamicBaseSerializer
 from .user import UserLiteSerializer
 from .state import StateLiteSerializer
@@ -200,7 +202,10 @@ class IssueCreateSerializer(BaseSerializer):
         # not surface the reason. Estimates stay optional; the manager dashboard
         # reports estimate coverage and falls back to hours assumed from priority.
 
-        return attrs
+        # Fork addition: the PMO's "No Orphan Work" gate (plane/pmo/gate.py). Last, so it sees
+        # the state and assignees Plane will actually save. Refuses only in workspaces that
+        # chose "enforce"; otherwise it just notes what changed for the guide.
+        return guard_issue_write(self, attrs, "assignee_ids")
 
     def create(self, validated_data):
         assignees = validated_data.pop("assignee_ids", None)

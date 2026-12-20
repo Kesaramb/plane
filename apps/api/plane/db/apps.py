@@ -7,3 +7,7 @@ from django.apps import AppConfig
 
 class DbConfig(AppConfig):
     name = "plane.db"
+
+    def ready(self):
+        # Fork addition: the PMO guide listens for work entering active work (plane/pmo).
+        from plane.pmo import signals  # noqa: F401

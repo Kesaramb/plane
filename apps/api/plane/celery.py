@@ -77,6 +77,12 @@ app.conf.beat_schedule = {
         "task": "plane.bgtasks.exporter_expired_task.delete_old_s3_link",
         "schedule": crontab(hour=3, minute=45),  # UTC 03:45
     },
+    # Fork addition: the PMO steward asks about gaps nobody acted on, before the working day
+    # starts in South Asia (UTC 23:07 is 04:37 at UTC+5:30). Off-minute, clear of the :00 rush.
+    "pmo-steward-daily": {
+        "task": "plane.bgtasks.pmo_guide_task.pmo_steward",
+        "schedule": crontab(hour=23, minute=7),
+    },
 }
 
 

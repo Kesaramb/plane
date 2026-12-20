@@ -47,6 +47,8 @@ from plane.db.models import (
 )
 from plane.utils.cycle_transfer_issues import transfer_cycle_issues
 from plane.utils.host import base_host
+from plane.pmo import guide as pmo_guide
+from plane.pmo.gate import guard_cycle_add
 from .base import BaseAPIView
 from plane.bgtasks.webhook_task import model_activity
 from plane.utils.openapi.decorators import cycle_docs
@@ -934,6 +936,17 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Fork addition: the PMO's "No Orphan Work" gate (plane/pmo/gate.py). Checked before
+        # anything is written, so a refused batch adds nothing. Refuses only under "enforce".
+        refusal = guard_cycle_add(cycle, issues)
+        if refusal:
+            return Response(
+                {"error": refusal, "code": "PMO_ENTRY_GATE", "message": refusal},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        already_here = {str(x) for x in CycleIssue.objects.filter(cycle_id=cycle_id).values_list("issue_id", flat=True)}
+        entering = [str(i) for i in issues if str(i) not in already_here]
+
         # Get all CycleWorkItems already created
         cycle_issues = list(CycleIssue.objects.filter(~Q(cycle_id=cycle_id), issue_id__in=issues))
         existing_issues = [
@@ -995,6 +1008,9 @@ class CycleIssueListCreateAPIEndpoint(BaseAPIView):
             notification=True,
             origin=base_host(request=request, is_app=True),
         )
+        # Fork addition: the PMO guide dates undated items to the cycle's end and asks for
+        # whatever else they lack (bulk writes fire no signals, so it is told directly).
+        pmo_guide.later("items_entered_cycle", entering, str(cycle_id), str(request.user.id), True)
         # Return all Cycle Issues
         return Response(
             CycleIssueSerializer(self.get_queryset(), many=True).data,

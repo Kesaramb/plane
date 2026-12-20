@@ -252,6 +252,40 @@ class Command(BaseCommand):
                 )
                 raise CommandError(f"estimate_hours '{wanted}' not available; options: {available}")
 
+        assignees = []
+        for who in p.get("assignees", []) or []:
+            user = User.objects.filter(email__iexact=who).first() or User.objects.filter(
+                display_name__iexact=who
+            ).first()
+            if not user:
+                raise CommandError(f"unknown assignee '{who}'")
+            assignees.append(user)
+
+        cycle = None
+        cycle_ref = p.get("cycle_id") or p.get("cycle")
+        if cycle_ref:
+            from plane.db.models import Cycle
+
+            cycles = Cycle.objects.filter(project=project, deleted_at__isnull=True)
+            cycle = (
+                cycles.filter(id=cycle_ref).first()
+                if _looks_like_uuid(cycle_ref)
+                else (cycles.filter(name__iexact=cycle_ref).first() or cycles.filter(name__icontains=cycle_ref).first())
+            )
+            if not cycle:
+                options = list(cycles.order_by("-start_date").values_list("name", flat=True)[:8])
+                raise CommandError(f"no cycle matching '{cycle_ref}' in {project.name}; options: {options}")
+            # Fork addition: going straight into a cycle is entering active work, so the PMO's
+            # "No Orphan Work" gate is asked before the item exists (plane/pmo/gate.py). Every
+            # assignee named here is made a project member below, so each one counts.
+            from plane.pmo.gate import guard_new_item_in_cycle
+
+            refusal = guard_new_item_in_cycle(
+                cycle, project, len({u.id for u in assignees}), p.get("target_date") or None, f'"{name}"'
+            )
+            if refusal:
+                raise CommandError(refusal)
+
         issue = Issue.objects.create(
             name=name,
             description_html=f"<p>{p['description']}</p>" if p.get("description") else "<p></p>",
@@ -265,14 +299,6 @@ class Command(BaseCommand):
             created_by=owner,
         )
 
-        assignees = []
-        for who in p.get("assignees", []) or []:
-            user = User.objects.filter(email__iexact=who).first() or User.objects.filter(
-                display_name__iexact=who
-            ).first()
-            if not user:
-                raise CommandError(f"unknown assignee '{who}'")
-            assignees.append(user)
         if assignees:
             IssueAssignee.objects.bulk_create(
                 [IssueAssignee(issue=issue, assignee=u, project=project, workspace=workspace) for u in assignees],
@@ -294,22 +320,15 @@ class Command(BaseCommand):
                         project=project, member=user, workspace=workspace, role=15, created_by=owner
                     )
 
-        cycle_ref = p.get("cycle_id") or p.get("cycle")
-        if cycle_ref:
-            from plane.db.models import Cycle
+        if cycle is not None:
+            from plane.pmo import guide
 
-            cycles = Cycle.objects.filter(project=project, deleted_at__isnull=True)
-            cycle = (
-                cycles.filter(id=cycle_ref).first()
-                if _looks_like_uuid(cycle_ref)
-                else (cycles.filter(name__iexact=cycle_ref).first() or cycles.filter(name__icontains=cycle_ref).first())
-            )
-            if not cycle:
-                options = list(cycles.order_by("-start_date").values_list("name", flat=True)[:8])
-                raise CommandError(f"no cycle matching '{cycle_ref}' in {project.name}; options: {options}")
-            CycleIssue.objects.create(
-                cycle=cycle, issue=issue, project=project, workspace=workspace, created_by=owner
-            )
+            # the guide then dates it to the cycle's end if it has no due date, and asks for
+            # anything else it lacks — on behalf of the manager who planned it
+            with guide.acting_as(owner.id if owner else None):
+                CycleIssue.objects.create(
+                    cycle=cycle, issue=issue, project=project, workspace=workspace, created_by=owner
+                )
 
         return {
             "ok": True,

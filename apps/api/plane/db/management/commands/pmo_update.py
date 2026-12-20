@@ -75,11 +75,15 @@ class Command(BaseCommand):
     # -------------------------------------------------------------------- kinds
     def _work_item(self, p):
         from plane.bgtasks.issue_activities_task import issue_activity
-        from plane.db.models import Cycle, CycleIssue, EstimatePoint, IssueAssignee, State, User
+        from plane.db.models import Cycle, CycleIssue, EstimatePoint, Issue, IssueAssignee, State, User
+        from plane.pmo import guide
+        from plane.pmo.gate import check_planned, is_member, live_assignee_ids
 
         issue = self._find_issue(p)
         project, workspace = issue.project, issue.workspace
         actor = self._actor(workspace, p.get("actor"))
+        # as it stands before this change, for the PMO entry gate below
+        original = Issue.all_objects.select_related("state", "project").get(pk=issue.pk)
 
         # snapshot for the activity feed, matching what the view sends
         before = {
@@ -137,8 +141,6 @@ class Command(BaseCommand):
             requested["estimate_point"] = str(point.id)
             changed.append(f"estimate -> {wanted}h")
 
-        issue.save()
-
         def resolve(names):
             out = []
             for who in names:
@@ -150,8 +152,34 @@ class Command(BaseCommand):
                 out.append(user)
             return out
 
-        if p.get("assignees") is not None:  # replace the whole set
-            people = resolve(p["assignees"])
+        people = resolve(p["assignees"]) if p.get("assignees") is not None else None
+        add_people = resolve(p["add_assignees"]) if people is None and p.get("add_assignees") else None
+        target_cycle = None
+        if p.get("cycle"):
+            cycles = Cycle.objects.filter(project=project, deleted_at__isnull=True)
+            target_cycle = cycles.filter(name__iexact=p["cycle"]).first() or cycles.filter(
+                name__icontains=p["cycle"]
+            ).first()
+            if not target_cycle:
+                options = list(cycles.order_by("-start_date").values_list("name", flat=True)[:8])
+                raise CommandError(f"no cycle '{p['cycle']}' in {project.name}; options: {options}")
+
+        # Fork addition: the PMO's "No Orphan Work" gate (plane/pmo/gate.py), asked once about
+        # the combined result before anything is written. Refuses only under "enforce"; the
+        # message reaches the manager through the connector as this command's error.
+        live = live_assignee_ids(issue.id, project.id)
+        if people is not None:
+            final_ids = [u.id for u in people if is_member(u.id, project.id)]
+        else:
+            final_ids = live + [u.id for u in (add_people or []) if u.id not in live and is_member(u.id, project.id)]
+        refusal = check_planned(original, issue.state, final_ids, issue.target_date, target_cycle)
+        if refusal:
+            raise CommandError(refusal)
+
+        with guide.acting_as(actor.id if actor else None):
+            issue.save()
+
+        if people is not None:  # replace the whole set
             IssueAssignee.objects.filter(issue=issue).delete()
             IssueAssignee.objects.bulk_create(
                 [IssueAssignee(issue=issue, assignee=u, project=project, workspace=workspace) for u in people],
@@ -159,27 +187,20 @@ class Command(BaseCommand):
             )
             requested["assignee_ids"] = [str(u.id) for u in people]
             changed.append("assignees -> " + (", ".join(u.display_name for u in people) or "nobody"))
-        elif p.get("add_assignees"):
-            people = resolve(p["add_assignees"])
+        elif add_people:
             IssueAssignee.objects.bulk_create(
-                [IssueAssignee(issue=issue, assignee=u, project=project, workspace=workspace) for u in people],
+                [IssueAssignee(issue=issue, assignee=u, project=project, workspace=workspace) for u in add_people],
                 ignore_conflicts=True,
             )
-            changed.append("added " + ", ".join(u.display_name for u in people))
+            changed.append("added " + ", ".join(u.display_name for u in add_people))
 
-        if p.get("cycle"):
-            cycles = Cycle.objects.filter(project=project, deleted_at__isnull=True)
-            cycle = cycles.filter(name__iexact=p["cycle"]).first() or cycles.filter(
-                name__icontains=p["cycle"]
-            ).first()
-            if not cycle:
-                options = list(cycles.order_by("-start_date").values_list("name", flat=True)[:8])
-                raise CommandError(f"no cycle '{p['cycle']}' in {project.name}; options: {options}")
+        if target_cycle is not None:
             CycleIssue.objects.filter(issue=issue).delete()
-            CycleIssue.objects.create(
-                cycle=cycle, issue=issue, project=project, workspace=workspace, created_by=actor
-            )
-            changed.append(f"cycle -> {cycle.name}")
+            with guide.acting_as(actor.id if actor else None):
+                CycleIssue.objects.create(
+                    cycle=target_cycle, issue=issue, project=project, workspace=workspace, created_by=actor
+                )
+            changed.append(f"cycle -> {target_cycle.name}")
 
         if not changed:
             raise CommandError("nothing to change — pass at least one field")

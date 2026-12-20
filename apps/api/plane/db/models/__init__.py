@@ -79,6 +79,21 @@ from .workspace import (
     TeamMember,
 )
 from .focus import FocusBlock, FocusOutcome
+from .pmo import (
+    PortfolioKind,
+    PortfolioProfile,
+    PortfolioStatus,
+    Program,
+    ProgramProject,
+    ProgramStatus,
+    ProjectKind,
+    ProjectProfile,
+    WorkGateMode,
+    Nudge,
+    NudgeLevel,
+    Decision,
+    DecisionKind,
+)
 from .announcement import (
     Announcement,
     AnnouncementAudience,

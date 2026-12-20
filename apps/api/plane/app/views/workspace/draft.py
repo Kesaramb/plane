@@ -29,6 +29,7 @@ from plane.app.serializers import (
     DraftIssueDetailSerializer,
 )
 from plane.db.models import (
+    Cycle,
     Issue,
     DraftIssue,
     CycleIssue,
@@ -41,6 +42,7 @@ from .. import BaseViewSet
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.utils.issue_filters import issue_filters
 from plane.utils.host import base_host
+from plane.pmo.gate import guard_new_item_in_cycle, is_member as is_project_member
 
 
 class WorkspaceDraftIssueViewSet(BaseViewSet):
@@ -222,6 +224,28 @@ class WorkspaceDraftIssueViewSet(BaseViewSet):
         )
 
         if serializer.is_valid():
+            # Fork addition: going straight into a cycle is entering active work, so the PMO's
+            # "No Orphan Work" gate is asked before the item exists (plane/pmo/gate.py) — a
+            # refusal must not leave it created outside the cycle. Refuses only under "enforce".
+            cycle_id = request.data.get("cycle_id", None)
+            if cycle_id:
+                cycle = Cycle.objects.filter(pk=cycle_id, project_id=draft_issue.project_id).first()
+                if cycle is not None:
+                    data = serializer.validated_data
+                    assignees = list(data.get("assignee_ids") or [])
+                    if not assignees:
+                        fallback = draft_issue.project.default_assignee_id
+                        assignees = [fallback] if fallback and is_project_member(fallback, draft_issue.project_id) else []
+                    refusal = guard_new_item_in_cycle(
+                        cycle,
+                        draft_issue.project,
+                        len(assignees),
+                        data.get("target_date"),
+                        f'"{data.get("name") or draft_issue.name}"',
+                    )
+                    if refusal:
+                        return Response({"error": refusal}, status=status.HTTP_400_BAD_REQUEST)
+
             serializer.save()
 
             issue_activity.delay(
