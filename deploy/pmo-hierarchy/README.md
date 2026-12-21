@@ -93,8 +93,15 @@ projects between workspaces, so the fold is logical:
   where it sits.
 - Only **new** work in the duplicate (created after the fold) is flagged
   `merged_duplicate` and asked to go to the canonical portfolio.
-- The fold time is the latest `merge` decision for the workspace, else the last
-  change to its profile.
+- The fold time is stored on the duplicate's profile (`merged_at`) the moment
+  it is folded, by the guide's button or by a plan. Only folding it, unfolding
+  it or folding it somewhere else changes it. Later edits to the profile (its
+  work gate, its owner, its notes) leave it alone, so new work stays new work.
+  Every fold is also recorded as a `merge` decision, with who made it.
+- A duplicate folded before migration `0131` got its fold time from its latest
+  `merge` decision, else from its profile's last change (the best that was known
+  then). If that left one empty, the PMO reads the latest `merge` decision, and
+  never the profile's last change.
 - The duplicate keeps its own `work_gate`. Give it the same one as its canonical
   portfolio if you want its new work guided.
 
@@ -136,6 +143,25 @@ believing work stopped when it didn't:
 A program reads the same, naming the Program Lead and "its projects". A kill
 starts "Acme is closed and leaves the review lists." (for a program, "… is
 cancelled."), followed by the same sentence for the mode.
+
+**A pause stops new work, not what's already under way.** In `guide` and
+`enforce`, when items there are still in progress or in a running or upcoming
+cycle, the confirmation says how many, and that they can finish:
+
+| Decision | What is added after the sentence for the mode |
+|---|---|
+| Pause a Portfolio, or pause or cancel a program | "12 items there are still in progress or in a cycle: they can finish, and the PMO will ask the Portfolio owner about them once." (a program says "in its projects" and "the Program Lead") |
+| ...when some of them still need an owner or a due date | The same, then: "2 of them still need an owner or a due date; the PMO asks for that first." |
+| ...when none of them has both yet | "3 items there are still in progress or in a cycle: they can finish. They still need an owner or a due date, so the PMO asks for that first, then asks the Portfolio owner about them once." |
+| Kill a Portfolio, or pause or cancel a program inside a closed one | "12 items there are still in progress or in a cycle. They can finish; a closed Portfolio leaves the PMO's lists, so nobody is asked about them." |
+
+"Once" is the `paused_work` card ([§2](#what-people-see)): one card for the
+whole Portfolio or program, not one per item. It is about work held back by
+the pause alone (one owner and a due date), so work still missing either is
+asked about first, item by item, and the card follows once something there is
+owned and dated. With the gate `off` the
+confirmation is unchanged, and a pause on a workspace that isn't a Portfolio
+counts nothing (only a Portfolio's status holds its work back).
 
 A program is `done` only when its anchor item is completed. "Enough tickets
 closed" is not the outcome.
@@ -211,8 +237,8 @@ through ([Enforce mode](#enforce-mode-what-it-refuses-and-its-rough-edges)).
   "Finite project / Ops Desk (recurring) / An admin folder (archive it)", a
   small dates-and-deliverable form, "I own it", "It's done", "Back to Todo",
   "Still on it", "New end: Fri 15 Jan", "Add 2 matching cycles", "Fold into
-  Acme", "Different clients", "Reviewed, no change". "Not now" snoozes a card
-  for 3 days.
+  Acme", "Different clients", "Reviewed, no change", "Let them finish". "Not
+  now" snoozes a card for 3 days.
   - Due-date buttons never offer a date before the item's start date. "Today" is
     the project's today: its own timezone, or `PMO_TIME_ZONE` when it is left at
     Plane's default "UTC".
@@ -262,6 +288,20 @@ Who is asked:
 
   When the item also lacks an owner or a date, the worker's card names only
   those.
+- **Work already under way where a Portfolio or program was paused**: pausing
+  stops new work, not what's already going. So the steward doesn't send a card
+  per item still in progress (or in a cycle) there. It asks the same person who
+  decides about the pause, once per pause, about all of it together (the
+  `paused_work` card below). Someone who starts or plans work there after the
+  pause is still asked about that item at that moment: that's new work. The
+  steward tells the two apart by Plane's activity log: an item counts as new
+  work when it was created after the pause, moved into a started state from
+  outside the started group (a move from "In Progress" to "In Review" doesn't
+  count), or added or moved into a running or upcoming cycle (Plane moves an
+  item between cycles in place, so only the log shows when). Older per-item
+  cards about work that was already under way settle once the Portfolio's or
+  program's card exists; until then they still count toward the person's open
+  list, and that card is raised ahead of their other cards.
 - **A batch**: when more than 3 items join a cycle at once with gaps, one summary
   card goes to whoever planned it (else the cycle's owner) instead of a card
   each, and a second summary about where the work sits goes to whoever can
@@ -302,6 +342,7 @@ The kinds of card:
 | silent | in progress with no update for 5+ days: "It's done", "Back to Todo", "Still on it" (steward) | any update. "Still on it" is itself the update: it adds a "Still on it." comment from the person, and the PMO asks again only if the item goes quiet for another 5 days. |
 | overdue | open past its due date on the project's calendar, with new dates to pick (steward) | a date from today on, or it's closed |
 | program | an active program has structural gaps, cycles out of step, no handoffs between its projects, late handoffs, or an anchor item past its date (steward) | they're fixed |
+| paused_work | a paused Portfolio, or a paused or cancelled program, still has owned, dated items in progress or in a running or upcoming cycle (steward, one card per Portfolio or program per pause, to whoever decides there): "Acme is paused, but 12 items there are still in progress". Let them finish, move them out of progress (or out of their cycle), or resume it. Buttons: "Let them finish" (records nothing and blocks nothing) and "Open". Never posted to the inbox. | "Let them finish" is pressed, it's active again, or nothing is under way there any more. Settled for that pause for good: only a new pause (a new pause or kill decision) asks again. Older per-item cards about that same work settle once it exists. |
 | duplicates | two workspaces look like one client, and one of them is a standing Portfolio the PMO guides (steward, to PMO admins) | folded in, marked "different clients", or everyone involved is classified with at most one standing Portfolio |
 | portfolio / review | a portfolio has no owner, or a weekly review is more than 8 days old (steward) | an owner is named, or a decision is recorded |
 | teams | the teams workspace, a core team or a team's lead is missing (steward, one card per PMO admin) | all five core teams exist and have a lead |
@@ -394,6 +435,12 @@ In an `enforce` workspace, these are refused:
   Both only while the auto-fill will really run: `PMO_GUIDE_ENABLED=1` and
   `PMO_GUIDE_AUTOFIX=1`. With either at `0` nothing would fill them, so they are
   refused like any other gap.
+
+  Neither is let through for Plane's starter items ("1. Create Projects 🎯" and
+  the rest, in a project that holds nothing else), because the guide never
+  fills those. The gate and the guide ask the very same question, so they can't
+  disagree. Once the project holds real work, a starter item is an ordinary
+  item again. An ordinary title costs no extra query.
 - **An edit that opens a gap on active work**, meaning work that is still in
   progress or in a running or upcoming cycle once the edit is saved: removing its
   only owner, clearing its due date, or giving unowned work two owners at once.
@@ -439,7 +486,8 @@ These are not checked, on purpose:
 - changing a state's group
 - done or cancelled items joining a cycle (a done draft converted straight into
   a cycle included): that is history, not active work
-- Plane's onboarding seed
+- Plane putting its onboarding seed in place (a background task, with nobody
+  acting)
 
 Items that become active only because an upcoming cycle's start date passes are
 caught by the steward.
@@ -536,11 +584,19 @@ the defaults. Then opt pilot workspaces in through the plan ([§5](#5-rolling-ou
 
 ### The migration
 
-The PMO adds one migration, `db/0130_pmo_hierarchy`. **It only creates new
-tables** (`pmo_portfolio_profiles`, `pmo_programs`, `pmo_program_projects`,
-`pmo_project_profiles`, `pmo_decisions`, `pmo_nudges`). But their foreign keys
-take a brief lock on the tables they point at: `workspaces`, `projects`,
-`issues` and `users`. That lock blocks writes, not reads.
+The PMO adds two migrations. Run `migrate db` to the latest, which is
+`db/0131_portfolioprofile_merged_at`:
+
+- `db/0130_pmo_hierarchy` **only creates new tables** (`pmo_portfolio_profiles`,
+  `pmo_programs`, `pmo_program_projects`, `pmo_project_profiles`,
+  `pmo_decisions`, `pmo_nudges`). But their foreign keys take a brief lock on
+  the tables they point at: `workspaces`, `projects`, `issues` and `users`. That
+  lock blocks writes, not reads.
+- `db/0131_portfolioprofile_merged_at` adds one empty column to the PMO's own
+  `pmo_portfolio_profiles` (when each folded duplicate was folded,
+  [§1](#1-the-hierarchy)) and fills it for duplicates already folded: from their
+  latest `merge` decision, else their profile's last change. It touches no
+  table of Plane's own, and it is instant.
 
 On a busy instance, a lock that has to wait behind a long transaction would hold
 up every write queued behind it. So apply the migration at a quiet time, with a
@@ -553,19 +609,26 @@ gives up and rolls back cleanly, and you run it again a minute later.
     # rebuild only the Python services (never a bare `docker compose build`: see deploy/pmo-banner/README.md)
     docker compose build api worker beat-worker
 
-    # at a quiet time: the new tables only, giving up after 5 s rather than queueing writes
+    # at a quiet time: to the latest (0131), giving up after 5 s rather than queueing writes
     docker compose run --rm --no-deps -e PGOPTIONS="-c lock_timeout=5s" \
-      api python manage.py migrate db 0130_pmo_hierarchy
+      api python manage.py migrate db
 
     docker compose up -d api worker beat-worker
 
 `PGOPTIONS` is read by libpq, so every statement in that run has
 `SET lock_timeout = '5s'`. If your database sits behind a pooler that refuses
-startup options, apply the SQL by hand instead:
+startup options, apply 0130's SQL by hand instead, then run 0131 as usual (it
+fills the new column in Python, which `sqlmigrate` can't print, and it locks
+only the PMO's own table):
 
     docker compose run --rm --no-deps api python manage.py sqlmigrate db 0130_pmo_hierarchy > 0130.sql
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SET lock_timeout = '5s'" -f 0130.sql
     docker compose run --rm --no-deps api python manage.py migrate db 0130_pmo_hierarchy --fake
+    docker compose run --rm --no-deps api python manage.py migrate db
+
+**Already on 0130** (an earlier PMO deploy): the same `migrate db` applies only
+0131. Check with `python manage.py showmigrations db | tail -3`: both
+`0130_pmo_hierarchy` and `0131_portfolioprofile_merged_at` should be ticked.
 
 The beat service picks up the daily steward on restart.
 
@@ -594,8 +657,11 @@ Every work item write passes through the gate, so the cheap answers come first:
   then also cover the two gaps the guide used to fill: starting unowned work and
   adding undated work to a cycle. So move any enforcing workspace back to
   `guide` (or `off`) first, unless you want that.
-- **The code itself:** run the rollback image tag. The new tables can stay.
-  Nothing in Plane reads them, and Plane's own tables were never changed.
+- **The code itself:** run the rollback image tag. The new tables can stay, and
+  so can 0131's column (code from before it simply doesn't read it). Nothing in
+  Plane reads them, and Plane's own tables were never changed. To take the
+  column away as well, `migrate db 0130_pmo_hierarchy` drops it and changes
+  nothing else.
 
 ---
 
@@ -1096,12 +1162,12 @@ the columns.
 
 | Piece | Where |
 |---|---|
-| Models (side tables) and migration | `apps/api/plane/db/models/pmo.py`, `apps/api/plane/db/migrations/0130_pmo_hierarchy.py` |
+| Models (side tables) and migrations | `apps/api/plane/db/models/pmo.py`, `apps/api/plane/db/migrations/0130_pmo_hierarchy.py`, `apps/api/plane/db/migrations/0131_portfolioprofile_merged_at.py` |
 | The rules, in one place | `apps/api/plane/pmo/rules.py` |
 | Entry gate | `apps/api/plane/pmo/gate.py` |
 | Who hears about a gap the worker can't fix | `apps/api/plane/pmo/routing.py` |
 | Guide (nudges, auto-fills, buttons) and the moments it listens for | `apps/api/plane/pmo/guide.py`, `apps/api/plane/pmo/signals.py`, `apps/api/plane/bgtasks/pmo_guide_task.py` |
-| Daily steward, and its own cards (late projects, teams) | `apps/api/plane/pmo/steward.py`, `apps/api/plane/pmo/steward_actions.py`, `manage.py pmo_steward`, beat `pmo-steward-daily` in `apps/api/plane/celery.py` |
+| Daily steward, and its own cards (late projects, teams, work under way in a paused portfolio or program) | `apps/api/plane/pmo/steward.py`, `apps/api/plane/pmo/steward_actions.py`, `manage.py pmo_steward`, beat `pmo-steward-daily` in `apps/api/plane/celery.py` |
 | Rollup and cycle sync | `apps/api/plane/pmo/hierarchy.py` |
 | Review decisions | `apps/api/plane/pmo/decisions.py` |
 | Audit and draft plan | `apps/api/plane/pmo/audit.py` |

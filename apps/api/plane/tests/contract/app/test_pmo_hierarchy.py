@@ -368,6 +368,84 @@ class TestWhatAPauseSays:
         message, _ = self._pause_then_try_a_cycle(api_client, world, {"workspace": "acme"})
         assert "record only" in message
 
+    def test_work_already_under_way_is_counted_and_may_finish(self, api_client, world):
+        today = timezone.localdate()
+        for n in range(2):
+            w.item(world["booking"], f"Under way {n}", group="started", owners=[world["casey"]], due=today + DAY)
+        boss = w.make_admin(w.person("morgan"))
+        paused = client_for(api_client, boss).post(DECISIONS, {"workspace": "acme", "kind": "pause"}, format="json")
+        assert paused.json()["message"] == (
+            "Acme is paused. Nothing is blocked: when someone starts or plans new work there, the PMO asks the "
+            "Portfolio owner about it. 2 items there are still in progress or in a cycle: they can finish, and "
+            "the PMO will ask the Portfolio owner about them once."
+        )
+        # a closed Portfolio leaves the PMO's lists, so the confirmation promises no card
+        killed = client_for(api_client, boss).post(DECISIONS, {"workspace": "acme", "kind": "kill"}, format="json")
+        assert killed.json()["message"].endswith(
+            "2 items there are still in progress or in a cycle. They can finish; a closed Portfolio leaves the "
+            "PMO's lists, so nobody is asked about them."
+        )
+
+    def test_work_still_missing_an_owner_or_a_date_is_asked_about_first(self, api_client, world):
+        # the Portfolio's card comes once something there is owned and dated (routing.paused_only), so
+        # the confirmation doesn't promise it for work that still needs an owner or a due date
+        for n in range(3):
+            w.item(world["booking"], f"Undated {n}", group="started", owners=[world["casey"]])
+        boss = w.make_admin(w.person("morgan"))
+        paused = client_for(api_client, boss).post(DECISIONS, {"workspace": "acme", "kind": "pause"}, format="json")
+        assert paused.json()["message"] == (
+            "Acme is paused. Nothing is blocked: when someone starts or plans new work there, the PMO asks the "
+            "Portfolio owner about it. 3 items there are still in progress or in a cycle: they can finish. They "
+            "still need an owner or a due date, so the PMO asks for that first, then asks the Portfolio owner "
+            "about them once."
+        )
+
+    def test_when_only_some_still_miss_an_owner_or_a_date_it_says_how_many(self, api_client, world):
+        today = timezone.localdate()
+        w.item(world["booking"], "Dated", group="started", owners=[world["casey"]], due=today + DAY)
+        w.item(world["booking"], "Undated", group="started", owners=[world["casey"]])
+        boss = w.make_admin(w.person("morgan"))
+        paused = client_for(api_client, boss).post(DECISIONS, {"workspace": "acme", "kind": "pause"}, format="json")
+        assert paused.json()["message"].endswith(
+            "2 items there are still in progress or in a cycle: they can finish, and the PMO will ask the "
+            "Portfolio owner about them once. 1 of them still needs an owner or a due date; the PMO asks for "
+            "that first."
+        )
+
+    def _under_way_then_pause(self, api_client, world, target):
+        w.item(world["booking"], "Under way", group="started", owners=[world["casey"]], due=timezone.localdate() + DAY)
+        boss = w.make_admin(w.person("morgan"))
+        response = client_for(api_client, boss).post(DECISIONS, {**target, "kind": "pause"}, format="json")
+        assert response.status_code == 201, response.json()
+        return response.json()["message"]
+
+    def test_in_enforce_mode_a_program_counts_its_work_under_way_too(self, api_client, world):
+        PortfolioProfile.objects.filter(workspace=world["acme"]).update(work_gate="enforce")
+        message = self._under_way_then_pause(api_client, world, {"program": str(world["program"].id)})
+        assert message == (
+            "[BL] BL launch is paused. New work in its projects can't start or join a cycle until it's resumed. "
+            "1 item in its projects is still in progress or in a cycle: it can finish, and the PMO will ask the "
+            "Program Lead about it once."
+        )
+
+    def test_a_program_in_a_closed_portfolio_promises_no_card(self, api_client, world):
+        # the steward is quiet in a killed Portfolio, so nobody will be asked
+        PortfolioProfile.objects.filter(workspace=world["acme"]).update(status="killed")
+        message = self._under_way_then_pause(api_client, world, {"program": str(world["program"].id)})
+        assert message.endswith(
+            "1 item in its projects is still in progress or in a cycle. It can finish; a closed Portfolio leaves "
+            "the PMO's lists, so nobody is asked about it."
+        )
+
+    def test_a_workspace_that_isnt_a_portfolio_counts_nothing(self, api_client, world):
+        # only a Portfolio's status holds its work back, so no card about work under way follows
+        PortfolioProfile.objects.filter(workspace=world["acme"]).update(kind="intake")
+        message = self._under_way_then_pause(api_client, world, {"workspace": "acme"})
+        assert message == (
+            "Acme is paused. Nothing is blocked: when someone starts or plans new work there, "
+            "the PMO asks the Portfolio owner about it."
+        )
+
     def test_a_paused_or_cancelled_program_says_the_same(self, api_client, world):
         pid = str(world["program"].id)
         message, refused = self._pause_then_try_a_cycle(api_client, world, {"program": pid})

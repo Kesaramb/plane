@@ -666,10 +666,10 @@ class TestHousekeeping:
 # 11. gaps only in where the work sits (F2 / D2)
 # ---------------------------------------------------------------------------------------
 class TestPlacementGaps:
-    @pytest.mark.parametrize("profile", [{"status": "paused"}, {"kind": "intake"}])
-    def test_the_card_goes_to_whoever_can_settle_it_and_never_to_an_inbox(self, acme, today, profile):
-        # Sam owns it and dated it: all that's wrong is where it sits, which Sam can't change
-        PortfolioProfile.objects.filter(workspace=acme.space).update(**profile)
+    def test_the_card_goes_to_whoever_can_settle_it_and_never_to_an_inbox(self, acme, today):
+        # Sam owns it and dated it: all that's wrong is where it sits, which Sam can't change. (Work
+        # under way in a paused Portfolio is asked about once for the whole Portfolio: TestPausedWork.)
+        PortfolioProfile.objects.filter(workspace=acme.space).update(kind="intake")
         issue = w.item(acme.proj, "Real work", group="started", owners=[acme.dev], due=today + 3 * DAY)
         steward.run()
         nudge = Nudge.objects.get(key=f"gate:{issue.id}")
@@ -696,9 +696,273 @@ class TestPlacementGaps:
         w.join(stray, acme.dev)
         proj = w.project(stray, "Old board", "OLD", lead=acme.lead, members=[acme.dev])
         issue = w.item(proj, "Started before the fold", group="started", owners=[acme.dev], due=today + 3 * DAY)
-        PortfolioProfile.objects.filter(workspace=stray).update(updated_at=timezone.now() + DAY)
+        PortfolioProfile.objects.filter(workspace=stray).update(merged_at=timezone.now() + DAY)
         steward.run()
         assert not Nudge.objects.filter(key=f"gate:{issue.id}").exists()
+
+    def test_work_started_in_a_folded_duplicate_after_the_fold_stays_flagged(self, acme, today):
+        # the fold time is stored: saving the duplicate's profile later doesn't move it
+        stray = w.space(acme.lead, "acme-co", "Acme Co", merged_into=acme.space)
+        w.join(stray, acme.dev)
+        proj = w.project(stray, "Old board", "OLD", lead=acme.lead, members=[acme.dev])
+        issue = w.item(proj, "Started after the fold", group="started", owners=[acme.dev], due=today + 3 * DAY)
+        profile = PortfolioProfile.objects.get(workspace=stray)
+        PortfolioProfile.objects.filter(pk=profile.pk).update(merged_at=issue.created_at - DAY)
+        profile.refresh_from_db()
+        profile.notes = "Checked."
+        profile.save()
+        steward.run()
+        assert Nudge.objects.filter(key=f"gate:{issue.id}", resolved_at__isnull=True).exists()
+
+
+# ---------------------------------------------------------------------------------------
+# 11b. work under way where a portfolio or program was paused: one card per pause, not per item
+# ---------------------------------------------------------------------------------------
+class TestPausedWork:
+    """Pausing stops new work, not what is under way. The person who paused it is asked once about
+    the work still going there (steward_actions "paused_work"), not once per item every night."""
+
+    def pause(self, acme, at=None):
+        PortfolioProfile.objects.filter(workspace=acme.space).update(status="paused")
+        decision = Decision.objects.create(workspace=acme.space, kind="pause", decided_by=acme.lead)
+        if at is not None:
+            Decision.objects.filter(pk=decision.pk).update(created_at=at)
+            decision.refresh_from_db()
+        return decision
+
+    def nights(self, count):
+        summaries = []
+        for _ in range(count):
+            summaries.append(steward.run())
+            for nudge in Nudge.objects.all():
+                age(nudge, hours=25)
+        return summaries
+
+    def under_way(self, acme, today, count, prefix="Task"):
+        return [
+            w.item(acme.proj, f"{prefix} {n}", group="started", owners=[acme.dev], due=today + 3 * DAY)
+            for n in range(count)
+        ]
+
+    def test_a_paused_portfolio_asks_its_decider_once_not_once_per_item(self, acme, today):
+        # the reviewer's case: twelve items in progress, four nights of the steward
+        decision = self.pause(acme)
+        self.under_way(acme, today, 12)
+        summaries = self.nights(4)
+        key = f"paused_work:portfolio:{acme.space.id}:{decision.id}"
+        assert open_keys() == [key]
+        card = Nudge.objects.get(key=key)
+        assert card.user_id == acme.lead.id and card.kind == "paused_work" and card.issue_id is None
+        assert card.title == "Acme is paused, but 12 items there are still in progress"
+        assert card.message.startswith("Pausing it stops new work, not what's already under way.")
+        assert [a["id"] for a in card.actions] == ["let_finish", "open"]
+        assert card.actions[0]["label"] == "Let them finish"
+        assert not Nudge.objects.filter(kind="gate").exists()  # no card per item
+        assert Nudge.objects.filter(kind="paused_work").count() == 1
+        assert sum(s["escalated"] for s in summaries) == 0 and not Notification.objects.exists()
+
+    def test_let_them_finish_settles_it_for_this_pause(self, acme, today):
+        self.pause(acme)
+        self.under_way(acme, today, 3)
+        steward.run()
+        card = Nudge.objects.get(kind="paused_work")
+        said = guide.act(card, acme.lead, "let_finish")
+        assert said == "Okay: the work already under way there can finish, and the PMO won't ask about it again."
+        card.refresh_from_db()
+        assert card.resolved_at is not None and card.dismissed_at is None
+        self.nights(3)
+        assert open_keys() == []
+        assert Nudge.objects.filter(kind="paused_work").count() == 1
+
+    def test_a_new_pause_after_a_resume_asks_again(self, acme, today):
+        self.pause(acme)
+        self.under_way(acme, today, 2)
+        steward.run()
+        guide.act(Nudge.objects.get(kind="paused_work"), acme.lead, "let_finish")
+        PortfolioProfile.objects.filter(workspace=acme.space).update(status="active")
+        Decision.objects.create(workspace=acme.space, kind="resume", decided_by=acme.lead)
+        self.nights(1)
+        assert open_keys() == []
+        again = self.pause(acme)
+        self.nights(1)
+        assert open_keys() == [f"paused_work:portfolio:{acme.space.id}:{again.id}"]
+
+    def test_work_started_after_the_pause_keeps_its_own_card(self, acme, today):
+        from plane.db.models import IssueActivity
+
+        long_ago = timezone.now() - 5 * DAY
+        before = self.under_way(acme, today, 1, "Under way")[0]
+        moved = w.item(acme.proj, "Moved into progress", owners=[acme.dev], due=today + 3 * DAY)
+        Issue.objects.filter(pk__in=[before.pk, moved.pk]).update(created_at=long_ago)
+        self.pause(acme, at=timezone.now() - 2 * DAY)
+        # a card an earlier steward run raised about work already under way, one per item
+        legacy = guide.raise_gate_nudge(Issue.objects.get(pk=before.pk))
+        assert legacy.user_id == acme.lead.id
+        # started since the pause: a new item, and an old one moved into progress (Plane's activity log)
+        fresh = self.under_way(acme, today, 1, "Started since")[0]
+        started = w.state(acme.proj, "started")
+        Issue.objects.filter(pk=moved.pk).update(state=started)
+        IssueActivity.objects.create(
+            issue=moved,
+            project=acme.proj,
+            workspace=acme.space,
+            verb="updated",
+            field="state",
+            new_identifier=started.id,
+            actor=acme.dev,
+        )
+        moments = []
+        for issue in (fresh, moved):
+            guide.on_item_started(str(issue.id), str(acme.dev.id), False)
+            moments.append(Nudge.objects.get(key=f"gate:{issue.id}"))
+        assert {m.user_id for m in moments} == {acme.lead.id}
+        steward.run()
+        legacy.refresh_from_db()
+        assert legacy.resolved_at is not None  # the Portfolio's card covers it now
+        for moment in moments:
+            moment.refresh_from_db()
+            assert moment.is_open  # new work since the pause: its own card stays
+        assert Nudge.objects.get(kind="paused_work").title == "Acme is paused, but 3 items there are still in progress"
+
+    def test_resuming_or_finishing_the_work_settles_the_card(self, acme, today):
+        self.pause(acme)
+        items = self.under_way(acme, today, 2)
+        steward.run()
+        card = Nudge.objects.get(kind="paused_work")
+        Issue.objects.filter(pk=items[0].pk).update(state=w.state(acme.proj, "completed"))
+        steward.run()
+        card.refresh_from_db()
+        assert card.is_open and card.title == "Acme is paused, but 1 item there is still in progress"
+        assert card.actions[0]["label"] == "Let it finish"
+        PortfolioProfile.objects.filter(workspace=acme.space).update(status="active")
+        summary = steward.run()
+        card.refresh_from_db()
+        assert card.resolved_at is not None and summary["resolved"] >= 1
+
+    def test_it_waits_its_turn_behind_the_daily_cap(self, acme, today):
+        self.pause(acme)
+        self.under_way(acme, today, 2)
+        for n in range(2):  # the decider already had their cards for today
+            guide.raise_nudge(acme.lead.id, f"earlier:{n}", "classify_workspace", "Earlier ask")
+        summary = steward.run(per_user_cap=2)
+        assert not Nudge.objects.filter(kind="paused_work").exists() and summary["held"] >= 1
+        for nudge in Nudge.objects.all():
+            age(nudge, hours=25)  # tomorrow
+        steward.run(per_user_cap=2)
+        assert Nudge.objects.filter(kind="paused_work", resolved_at__isnull=True).count() == 1
+
+    def test_a_cancelled_program_is_asked_about_as_a_program(self, acme, today):
+        ops = w.project(acme.space, "Acme Ops", "OPS", lead=acme.lead, members=[acme.dev])
+        program = w.program(acme.space, "AC", [acme.proj], lead_project=acme.proj, owner=acme.dev, status="cancelled")
+        for n in range(3):
+            w.item(acme.proj, f"Launch task {n}", group="started", owners=[acme.lead], due=today + 3 * DAY)
+        w.item(ops, "Ops task", group="started", owners=[acme.dev], due=today + 3 * DAY)  # not paused
+        steward.run()
+        card = Nudge.objects.get(kind="paused_work")
+        assert card.key == f"paused_work:program:{program.id}:cancelled"
+        assert card.user_id == acme.dev.id and card.program_id == program.id  # the Program Lead
+        assert card.title == "[AC] AC launch is cancelled, but 3 items in its projects are still in progress"
+        assert "Cancelling it stops new work" in card.message and "restart [AC] AC launch" in card.message
+        assert not Nudge.objects.filter(kind="gate").exists()
+
+    def test_work_moved_into_a_live_cycle_after_the_pause_keeps_its_own_card(self, acme, today):
+        # Plane's cycle add and "Transfer work items" move an item from another cycle by re-pointing its
+        # CycleIssue row, so the row keeps its old created_at; Plane's activity log records the move
+        from plane.db.models import IssueActivity
+
+        long_ago = timezone.now() - 10 * DAY
+        finished = w.cycle(acme.proj, acme.lead, today - 20 * DAY, today - 6 * DAY, "S1")
+        live = w.cycle(acme.proj, acme.lead, today - DAY, today + 10 * DAY, "S2")
+        running = self.under_way(acme, today, 1, "Running")[0]  # so the Portfolio's card exists too
+        rolled = w.item(acme.proj, "Rolled over", group="unstarted", owners=[acme.dev], due=today + 5 * DAY)
+        Issue.objects.filter(pk__in=[running.pk, rolled.pk]).update(created_at=long_ago)
+        row = CycleIssue.objects.create(cycle=finished, issue=rolled, project=acme.proj, workspace=acme.space)
+        CycleIssue.objects.filter(pk=row.pk).update(created_at=long_ago)
+        self.pause(acme, at=timezone.now() - 2 * DAY)
+        CycleIssue.objects.filter(pk=row.pk).update(cycle_id=live.id)  # what Plane's bulk_update does
+        IssueActivity.objects.create(
+            issue=rolled,
+            project=acme.proj,
+            workspace=acme.space,
+            verb="updated",
+            field="cycles",
+            old_identifier=finished.id,
+            new_identifier=live.id,
+            actor=acme.dev,
+        )
+        guide.on_items_entered_cycle([str(rolled.id)], str(live.id), str(acme.dev.id), False)
+        moment = Nudge.objects.get(key=f"gate:{rolled.id}")
+        assert moment.is_open and moment.user_id == acme.lead.id
+        self.nights(2)
+        moment.refresh_from_db()
+        assert moment.is_open  # planned since the pause: its own card stays
+        assert Nudge.objects.filter(kind="paused_work", resolved_at__isnull=True).count() == 1
+
+    def test_a_move_between_two_started_states_is_not_new_work(self, acme, today):
+        # "In Progress" to "In Review" after the pause: the item was already under way, so an older
+        # per-item card about it is covered by the Portfolio's card and settles
+        from plane.db.models import IssueActivity, State
+
+        item = self.under_way(acme, today, 1, "Under way")[0]
+        Issue.objects.filter(pk=item.pk).update(created_at=timezone.now() - 10 * DAY)
+        self.pause(acme, at=timezone.now() - 2 * DAY)
+        legacy = guide.raise_gate_nudge(Issue.objects.get(pk=item.pk))
+        assert legacy is not None and legacy.user_id == acme.lead.id
+        in_progress = w.state(acme.proj, "started")
+        review = State.objects.create(
+            name="In Review", group="started", project=acme.proj, workspace=acme.space, color="#000000"
+        )
+        Issue.objects.filter(pk=item.pk).update(state=review)
+        IssueActivity.objects.create(
+            issue=item,
+            project=acme.proj,
+            workspace=acme.space,
+            verb="updated",
+            field="state",
+            old_identifier=in_progress.id,
+            new_identifier=review.id,
+            actor=acme.dev,
+        )
+        self.nights(2)
+        legacy.refresh_from_db()
+        assert legacy.resolved_at is not None
+        assert open_keys(acme.lead) == [Nudge.objects.get(kind="paused_work").key]
+
+    def test_covered_cards_fill_the_list_until_the_card_that_replaces_them_exists(self, acme, today):
+        # the night after deploy: a full list of older per-item cards about work under way, and more
+        # important asks of the decider's own. The Portfolio's card goes first (it replaces the list),
+        # and the person never ends the night above the ceiling.
+        long_ago = timezone.now() - 10 * DAY
+        items = self.under_way(acme, today, steward.OPEN_CEILING, "Under way")
+        Issue.objects.filter(pk__in=[i.pk for i in items]).update(created_at=long_ago)
+        self.pause(acme, at=timezone.now() - 2 * DAY)
+        for item in items:
+            guide.raise_gate_nudge(Issue.objects.get(pk=item.pk))
+        for nudge in Nudge.objects.all():
+            age(nudge, hours=48)
+        mine = [w.item(acme.proj, f"Mine {n}", group="started", owners=[acme.lead]) for n in range(6)]
+        Issue.objects.filter(pk__in=[i.pk for i in mine]).update(created_at=long_ago)
+        summary = steward.run()
+        still = Nudge.objects.filter(user=acme.lead, resolved_at__isnull=True, dismissed_at__isnull=True)
+        assert still.count() <= steward.OPEN_CEILING
+        assert still.filter(kind="paused_work").count() == 1
+        assert summary["by_kind"]["paused_work"] == 1
+        assert summary["by_kind"]["gate"] == steward.PER_USER_CAP - 1
+        assert not still.filter(issue_id__in=[i.pk for i in items]).exists()  # covered, now settled
+
+    def test_a_held_scope_card_leaves_the_covered_cards_counted(self, acme, today):
+        # the older cards were all raised today, so the decider's cap is spent: the scope card waits for
+        # tomorrow, and its covered cards stay open and still count meanwhile
+        items = self.under_way(acme, today, steward.OPEN_CEILING, "Under way")
+        Issue.objects.filter(pk__in=[i.pk for i in items]).update(created_at=timezone.now() - 10 * DAY)
+        self.pause(acme, at=timezone.now() - 2 * DAY)
+        for item in items:
+            guide.raise_gate_nudge(Issue.objects.get(pk=item.pk))
+        w.item(acme.proj, "Mine", group="started", owners=[acme.lead])
+        summary = steward.run()
+        still = Nudge.objects.filter(user=acme.lead, resolved_at__isnull=True, dismissed_at__isnull=True)
+        assert summary["raised"] == 0 and summary["held"] >= 2
+        assert still.count() == steward.OPEN_CEILING and not still.filter(kind="paused_work").exists()
 
 
 # ---------------------------------------------------------------------------------------

@@ -361,28 +361,17 @@ def safely(fn, *args, **kwargs):
         return None
 
 
-# Fork addition: Plane's onboarding seed is left alone. Every new workspace gets a starter project,
-# two cycles and a handful of "1. Create Projects 🎯" items from a background task, with no one
-# acting. Dating them would leave every new workspace with overdue boilerplate a few weeks later.
-# signals.py doesn't queue these moments at all; this is the same rule again where they run.
+# Fork addition: Plane's onboarding seed is left alone (gate.is_seed_item says why). signals.py
+# doesn't queue these moments at all; this is the same rule again where they run, and the gate asks
+# the very same question before it lets a gap through on the promise that the guide fills it.
 def _bot_ids(user_ids):
-    ids = [uid for uid in user_ids if uid]
-    return set(User.objects.filter(id__in=ids, is_bot=True).values_list("id", flat=True)) if ids else set()
-
-
-def _starter_project(project_id):
-    counts = Issue.issue_objects.filter(project_id=project_id).aggregate(
-        total=Count("id"), seeds=Count("id", filter=Q(name__in=sorted(rules.SEED_ISSUE_TITLES)))
-    )
-    return rules.is_starter_project(counts["total"] or 0, counts["seeds"] or 0)
+    return gate.bot_ids(user_ids)
 
 
 def _is_seed(issue, actor_id, bots=None):
     """Put in place by a bot with nobody acting, or one of Plane's starter items still sitting in a
     project that holds nothing else."""
-    if not actor_id and issue.created_by_id in (bots if bots is not None else _bot_ids([issue.created_by_id])):
-        return True
-    return rules.is_seed_title(issue.name) and _starter_project(issue.project_id)
+    return gate.is_seed_item(issue.name, issue.project_id, issue.created_by_id, actor_id, bots)
 
 
 # ---------------------------------------------------------------------------------------
@@ -655,7 +644,7 @@ def on_items_entered_cycle(issue_ids, cycle_id, actor_id, via_api):
     cycle = Cycle.objects.filter(id=cycle_id).select_related("project", "workspace").first()
     if not cycle or not gate.is_live_cycle(cycle):
         return
-    if not actor_id and cycle.created_by_id in _bot_ids([cycle.created_by_id]):
+    if gate.is_seed_cycle(cycle, actor_id):
         return  # Plane's onboarding seed (see _is_seed)
     ctx = gate.place_context(cycle.workspace_id, cycle.project_id)
     if ctx["mode"] == "off":
@@ -1581,10 +1570,25 @@ def _act_merge_into(nudge, user, value):
     profile = PortfolioProfile.objects.filter(workspace_id=nudge.workspace_id).first() or PortfolioProfile(
         workspace_id=nudge.workspace_id, kind=PortfolioKind.PORTFOLIO
     )
+    old_target = profile.merged_into_id
     profile.kind = PortfolioKind.PORTFOLIO
     profile.merged_into_id = target.workspace_id
-    profile.save()
-    # anything already folded into this one now points straight at the canonical portfolio
+    profile.save()  # sets merged_at: the fold time new work is judged by (PortfolioProfile.save)
+    if old_target != target.workspace_id:
+        # Fork addition: on the record, as the plan command records a fold (plan.py), so the review
+        # can see who folded it and when. The note names no workspace: the duplicate's own members
+        # read its decisions and may not see the target; changes keeps the slugs, for PMO admins.
+        ids = [i for i in (old_target, target.workspace_id) if i]
+        slugs = dict(Workspace.objects.filter(id__in=ids).values_list("id", "slug"))
+        Decision.objects.create(
+            workspace_id=nudge.workspace_id,
+            kind=DecisionKind.MERGE,
+            note="Folded into its canonical Portfolio.",
+            changes={"merged_into": [slugs.get(old_target), slugs.get(target.workspace_id)]},
+            decided_by=user,
+        )
+    # anything already folded into this one now points straight at the canonical portfolio; their own
+    # fold time stays (they were folded earlier), which .update() leaves alone
     PortfolioProfile.objects.filter(merged_into_id=nudge.workspace_id).update(merged_into_id=target.workspace_id)
     return "Merged."
 

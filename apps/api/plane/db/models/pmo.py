@@ -40,8 +40,13 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from .base import BaseModel
+
+# Fork addition: what PortfolioProfile remembers about merged_into as it was read from the database.
+# A distinct marker, because None is a real value there ("not folded").
+_NOT_READ = object()
 
 
 class PortfolioKind(models.TextChoices):
@@ -94,6 +99,11 @@ class PortfolioProfile(BaseModel):
     portfolio for every rollup and for the entry gate. Plane cannot move projects between
     workspaces, so the physical merge can come later; the logical one restores portfolio-level
     visibility on the day it is recorded.
+
+    merged_at is when it was folded: work created before then is the canonical portfolio's to
+    finish where it is, work created after is new work that belongs there (plane/pmo/rules.py).
+    save() keeps it: set when merged_into is set or points somewhere new, cleared when it is
+    cleared, left alone by every other edit.
     """
 
     workspace = models.ForeignKey("db.Workspace", on_delete=models.CASCADE, related_name="pmo_profiles")
@@ -102,6 +112,10 @@ class PortfolioProfile(BaseModel):
     merged_into = models.ForeignKey(
         "db.Workspace", on_delete=models.SET_NULL, null=True, blank=True, related_name="pmo_merged_profiles"
     )
+    # Fork addition: a stored time, not one worked out from updated_at or the decision log. Read from
+    # updated_at, the fold moved every time anything else on the profile was saved (its work gate, its
+    # owner), and work started in the duplicate after the fold stopped counting as new work.
+    merged_at = models.DateTimeField(null=True, blank=True)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -128,6 +142,41 @@ class PortfolioProfile(BaseModel):
 
     def __str__(self):
         return f"{self.workspace_id} · {self.kind}"
+
+    # Fork addition: merged_at follows merged_into without a query of its own. The value read from the
+    # database is noted when the row is loaded, so save() can tell a fold (or a new target) from any
+    # other edit. QuerySet.update() bypasses this on purpose: re-pointing profiles that were folded
+    # into a duplicate at its canonical portfolio keeps the time they were folded.
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        if "merged_into_id" in field_names:
+            instance._loaded_merged_into_id = values[field_names.index("merged_into_id")]
+        else:
+            instance._loaded_merged_into_id = _NOT_READ  # deferred: save() leaves merged_at alone
+        return instance
+
+    def refresh_from_db(self, using=None, fields=None, **kwargs):
+        super().refresh_from_db(using=using, fields=fields, **kwargs)
+        if fields is None or "merged_into" in fields or "merged_into_id" in fields:
+            self._loaded_merged_into_id = self.__dict__.get("merged_into_id")
+
+    def save(self, *args, **kwargs):
+        adding = self._state.adding
+        loaded = None if adding else getattr(self, "_loaded_merged_into_id", _NOT_READ)
+        current = self.__dict__.get("merged_into_id", _NOT_READ)
+        update_fields = kwargs.get("update_fields")
+        saving_it = update_fields is None or bool({"merged_into", "merged_into_id"} & set(update_fields))
+        known = loaded is not _NOT_READ and current is not _NOT_READ
+        if saving_it and known and (str(current) if current else None) != (str(loaded) if loaded else None):
+            # a profile created already folded keeps a fold time it was given (an import, a test)
+            if not (adding and current and self.merged_at):
+                self.merged_at = timezone.now() if current else None
+            if update_fields is not None:
+                kwargs["update_fields"] = [*update_fields, "merged_at"]
+        super().save(*args, **kwargs)
+        if saving_it and current is not _NOT_READ:
+            self._loaded_merged_into_id = current
 
 
 class ProgramStatus(models.TextChoices):
@@ -319,7 +368,9 @@ class Nudge(BaseModel):
     workspace = models.ForeignKey(
         "db.Workspace", on_delete=models.CASCADE, null=True, blank=True, related_name="pmo_nudges"
     )
-    project = models.ForeignKey("db.Project", on_delete=models.CASCADE, null=True, blank=True, related_name="pmo_nudges")
+    project = models.ForeignKey(
+        "db.Project", on_delete=models.CASCADE, null=True, blank=True, related_name="pmo_nudges"
+    )
     issue = models.ForeignKey("db.Issue", on_delete=models.CASCADE, null=True, blank=True, related_name="pmo_nudges")
     program = models.ForeignKey(Program, on_delete=models.CASCADE, null=True, blank=True, related_name="nudges")
     kind = models.CharField(max_length=32)

@@ -69,13 +69,9 @@ def _is_bot(user_id):
 
 def _is_seed(issue):
     """Plane's onboarding seed: written by a bot user, or a starter title in a project that holds
-    nothing else. Only asked when nobody is acting, so it costs nothing on ordinary writes."""
-    if _is_bot(issue.created_by_id):
-        return True
-    if not rules.is_seed_title(issue.name):
-        return False
-    items = Issue.issue_objects.filter(project_id=issue.project_id)
-    return rules.is_starter_project(items.count(), items.filter(name__in=rules.SEED_ISSUE_TITLES).count())
+    nothing else. Only asked when nobody is acting, so it costs nothing on ordinary writes.
+    Fork addition: the same rule the guide and the gate use (gate.is_seed_item)."""
+    return gate.is_seed_item(issue.name, issue.project_id, issue.created_by_id, None)
 
 
 def _opened_an_owner_gap(before):

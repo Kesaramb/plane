@@ -14,6 +14,9 @@
 # refused, and the PMO asks the person who decides (the Portfolio owner, the Program Lead) about new
 # work started or planned there; with the gate "off" it is a record only. The message returned to
 # the meeting says which of these happened, so nobody leaves believing work stopped when it didn't.
+# It stops new work, not what's already under way: the message also says how many items are still
+# in progress or in a cycle there, that they may finish, and that the person who decides is asked
+# about them once (steward_actions "paused_work"), not once per item.
 #
 # Any decision is also a review: the portfolio's or program's last_reviewed_at moves with it, so
 # "reviewed, no change" is only needed when nothing changed.
@@ -203,25 +206,79 @@ def _portfolio(user, data, scope, kind, note):
         profile.save()
 
     decision = Decision.objects.create(workspace=workspace, kind=kind, note=note, changes=changes, decided_by=user)
-    mode = gate_mode(workspace.id) if kind in (DecisionKind.PAUSE, DecisionKind.KILL) else None
-    return decision, _portfolio_message(workspace.name, kind, mode)
+    mode, running, missing = None, 0, 0
+    if kind in (DecisionKind.PAUSE, DecisionKind.KILL):
+        mode = gate_mode(workspace.id)
+        # Fork addition: only a Portfolio's status holds its work back (rules.placement_violation), so
+        # only there is the work under way counted, and only there does a card about it follow
+        if profile is not None and profile.kind == PortfolioKind.PORTFOLIO:
+            running, missing = _running("portfolio", workspace.id, mode)
+    return decision, _portfolio_message(workspace.name, kind, mode, running, missing)
 
 
-def _new_work(mode, who, where="there", until=""):
+def _running(kind, scope_id, mode):
+    """(how many items are still in progress or in a running or upcoming cycle in a scope just paused
+    or closed, how many of those lack an owner or a due date) (steward_actions.under_way: the count
+    its card will show). Not looked up with the gate off: the confirmation says nothing about them
+    then."""
+    if mode not in ("guide", "enforce"):
+        return 0, 0
+    from . import steward_actions
+
+    counts = steward_actions.under_way(kind, scope_id, ready=True)
+    return counts["total"], counts["total"] - counts["ready"]
+
+
+def _new_work(mode, who, where="there", until="", running=0, asked=True, missing=0):
     """What a pause or a kill means for new work, by the workspace's gate mode (see the note at the
-    top). It follows the sentence that says what was decided."""
+    top), and for the work already under way there. It follows the sentence that says what was decided.
+
+    Fork addition: pausing stops new work, not what's already under way. Saying how much is still
+    running, and that it may finish, tells the meeting what the pause leaves alone; the person who
+    decides is then asked about it once (steward_actions "paused_work"), not once per item. asked=False
+    where the steward stays quiet (a closed Portfolio), so the confirmation doesn't promise a card.
+    missing: how many of the running items still need an owner or a due date. The steward asks for
+    those first, one by one, and raises the card once something there is owned and dated, so the
+    confirmation says so instead of promising a card that won't come yet."""
     if mode == "enforce":
-        return f"New work {where} can't start or join a cycle{until}."
-    if mode == "guide":
-        return f"Nothing is blocked: when someone starts or plans new work {where}, the PMO asks {who} about it."
-    return "The work gate is off for this workspace, so this is a record only: nobody is stopped or asked."
+        said = f"New work {where} can't start or join a cycle{until}."
+    elif mode == "guide":
+        said = f"Nothing is blocked: when someone starts or plans new work {where}, the PMO asks {who} about it."
+    else:
+        return "The work gate is off for this workspace, so this is a record only: nobody is stopped or asked."
+    if not running:
+        return said
+    one = running == 1
+    items = f"{running} item{'' if one else 's'} {where} {'is' if one else 'are'} still in progress or in a cycle"
+    they, them = ("It", "it") if one else ("They", "them")
+    if not asked:
+        left = "a closed Portfolio leaves the PMO's lists, so nobody is asked about"
+        return f"{said} {items}. {they} can finish; {left} {them}."
+    if missing >= running:
+        need = "It still needs" if one else "They still need"
+        return (
+            f"{said} {items}: {they.lower()} can finish. {need} an owner or a due date, so the PMO asks "
+            f"for that first, then asks {who} about {them} once."
+        )
+    if missing:
+        some = f"{missing} of them still {'needs' if missing == 1 else 'need'} an owner or a due date"
+        return (
+            f"{said} {items}: {they.lower()} can finish, and the PMO will ask {who} about {them} once. "
+            f"{some}; the PMO asks for that first."
+        )
+    return f"{said} {items}: {they.lower()} can finish, and the PMO will ask {who} about {them} once."
 
 
-def _portfolio_message(name, kind, mode=None):
+def _portfolio_message(name, kind, mode=None, running=0, missing=0):
     if kind == DecisionKind.PAUSE:
-        return f"{name} is paused. " + _new_work(mode, "the Portfolio owner", until=" until it's resumed")
+        return f"{name} is paused. " + _new_work(
+            mode, "the Portfolio owner", until=" until it's resumed", running=running, missing=missing
+        )
     if kind == DecisionKind.KILL:
-        return f"{name} is closed and leaves the review lists. " + _new_work(mode, "the Portfolio owner")
+        # the steward stays quiet in a closed Portfolio (steward.Steward.excluded): nobody will be asked
+        return f"{name} is closed and leaves the review lists. " + _new_work(
+            mode, "the Portfolio owner", running=running, asked=False
+        )
     return {
         DecisionKind.START: f"{name} is active. Work there can enter cycles.",
         DecisionKind.RESUME: f"{name} is active again. Work there can enter cycles.",
@@ -270,8 +327,16 @@ def _program(user, data, scope, kind, note):
     decision = Decision.objects.create(
         workspace_id=program.workspace_id, program=program, kind=kind, note=note, changes=changes, decided_by=user
     )
-    mode = gate_mode(program.workspace_id) if kind in (DecisionKind.PAUSE, DecisionKind.KILL) else None
-    return decision, _program_message(label, kind, program, mode)
+    mode, running, missing, asked = None, 0, 0, True
+    if kind in (DecisionKind.PAUSE, DecisionKind.KILL):
+        mode = gate_mode(program.workspace_id)
+        running, missing = _running("program", program.id, mode)
+        if running:
+            from . import guide
+
+            # Fork addition: in a closed Portfolio the steward is quiet, so no card will follow
+            asked = not guide._steward_quiet(program.workspace_id)
+    return decision, _program_message(label, kind, program, mode, running, asked, missing)
 
 
 def _require_anchor_done(program):
@@ -296,11 +361,15 @@ def _require_anchor_done(program):
         )
 
 
-def _program_message(label, kind, program, mode=None):
+def _program_message(label, kind, program, mode=None, running=0, asked=True, missing=0):
     if kind == DecisionKind.PAUSE:
-        return f"{label} is paused. " + _new_work(mode, "the Program Lead", "in its projects", " until it's resumed")
+        return f"{label} is paused. " + _new_work(
+            mode, "the Program Lead", "in its projects", " until it's resumed", running, asked, missing
+        )
     if kind == DecisionKind.KILL:
-        return f"{label} is cancelled. " + _new_work(mode, "the Program Lead", "in its projects")
+        return f"{label} is cancelled. " + _new_work(
+            mode, "the Program Lead", "in its projects", running=running, asked=asked, missing=missing
+        )
     return {
         DecisionKind.START: f"{label} is active.",
         DecisionKind.RESUME: f"{label} is active again.",

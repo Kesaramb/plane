@@ -16,9 +16,10 @@
 #
 # WHAT IT ASKS, MOST IMPORTANT FIRST
 #   1 gate                active work that can't count: no single owner or no due date → its one
-#                         owner, else the project lead. When all that's left is where it sits (a
-#                         paused Portfolio or Program, the intake workspace) → whoever can settle
-#                         that (guide.placement_receiver), never the worker, who can't
+#                         owner, else the project lead. When all that's left is where it sits (the
+#                         intake workspace, a folded duplicate) → whoever can settle that
+#                         (guide.placement_receiver), never the worker, who can't. When all that's
+#                         left is a pause, the item has no card of its own: see paused_work
 #   2 silent              in progress with no update for 5+ days → each owner: "Still on it?"
 #                         ("Still on it" is an answer: it counts as the update)
 #   3 overdue             open and past its due date where the project's team works → each owner,
@@ -30,6 +31,10 @@
 #   5 classify_workspace  a workspace with real work that isn't placed in the hierarchy → its owner
 #   6 program             an active program with structural gaps, cycles out of step, no handoffs
 #                         between its projects, late handoffs or a late anchor item → its lead
+#     paused_work         a paused Portfolio, or a paused or cancelled program, where owned, dated
+#                         work is still under way → whoever decides there, ONE card per pause, never
+#                         one per item: pausing stops new work, not what's already going. "Let them
+#                         finish" settles it for that pause (steward_actions.py)
 #   7 duplicates          two workspaces that look like one client → the PMO (instance) admins
 #   8 portfolio / review  a portfolio with no owner, or a weekly review gone stale → its owner,
 #                         else the PMO admins (else, on an instance with none, the workspace's owner)
@@ -54,7 +59,8 @@
 # A workspace whose gate mode is "off", a template workspace, a killed or archived portfolio, and
 # Plane's onboarding seed items wherever they are still just boilerplate. Merged duplicates and
 # paused portfolios are not skipped: new work there still can't count, and whoever can settle
-# that is told why.
+# that is told why. Work that was already under way when a portfolio or program was paused is
+# asked about once for the whole of it (paused_work), not item by item, every night.
 #
 # WHY IT READS IN BULK
 # The live instance has ~90 workspaces and ~4k items. Everything the passes need is read in a
@@ -71,7 +77,7 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import connection
-from django.db.models import Count, F, Max, Q
+from django.db.models import Count, F, Q
 from django.utils import timezone
 
 from plane.db.models import (
@@ -114,8 +120,12 @@ ESCALATE_SLACK = datetime.timedelta(hours=1)
 # Fork addition: one run at a time (pg_try_advisory_lock on this key, "pmo_stwd"). Raising is safe
 # twice over, but two runs at once would each count the day's cards before the other raised any.
 RUN_LOCK = 0x706D6F5F73747764
-# Kinds never posted to the inbox: a refusal only explains a toast; it is not a gap to chase.
-NOT_ESCALATED = ("refused",)
+# Kinds never posted to the inbox: a refusal only explains a toast; it is not a gap to chase. Work
+# under way in a paused portfolio or program is settled by the person who paused it, not by an inbox
+# (it is about no one item, so the inbox couldn't show it anyway).
+NOT_ESCALATED = ("refused", "paused_work")
+# Kinds that are not asks, so they don't count against the daily cap: a refusal only explains a toast.
+NOT_ASKS = ("refused",)
 WORKSPACE_ADMIN = 20
 CLOSED = (PortfolioStatus.KILLED, PortfolioStatus.ARCHIVED)
 STANDING = (PortfolioStatus.ACTIVE, PortfolioStatus.PAUSED)
@@ -130,6 +140,7 @@ PRIORITY = {
     "folder": 4,
     "classify_workspace": 5,
     "program": 6,
+    "paused_work": 6,
     "duplicates": 7,
     "portfolio": 8,
     "review": 8,
@@ -642,6 +653,9 @@ class Steward:
         self.open_count = Counter()
         self.folders = set()
         self.members = set()
+        self.paused = defaultdict(list)
+        self.paused_scopes = {}
+        self.covered = {}
         self.summary = {
             "ok": True,
             "dry_run": dry_run,
@@ -694,6 +708,7 @@ class Steward:
             return self.summary
         for step in (
             self.pass_items,
+            self.pass_paused_work,
             self.pass_projects,
             self.pass_workspaces,
             self.pass_programs,
@@ -704,6 +719,7 @@ class Steward:
             self.safely(step)
         self.safely(self.housekeeping)
         self.safely(self.raise_chosen)
+        self.safely(self.settle_covered)
         self.safely(self.escalate)
         if self.dry_run:
             self.safely(self.name_people)
@@ -754,21 +770,13 @@ class Steward:
         # projects someone answered "An admin folder" for: never asked what kind of work they are again
         self.folders = guide.marked_folders(list(self.projects))
         # when each folded duplicate was folded (gate.merged_at): work it held then is not new work
-        self.merged_at = {
-            ws_id: profile.updated_at
-            for ws_id, profile in self.profiles.items()
-            if profile.merged_into_id and profile.merged_into_id != ws_id
-        }
-        self.merged_at.update(
-            Decision.objects.filter(kind=DecisionKind.MERGE, workspace_id__in=list(self.merged_at))
-            .order_by()
-            .values("workspace_id")
-            .annotate(latest=Max("created_at"))
-            .values_list("workspace_id", "latest")
-        )
-        self.program_status = dict(
-            ProgramProject.objects.filter(program__deleted_at__isnull=True).values_list("project_id", "program__status")
-        )
+        self.merged_at = gate.merge_times(self.profiles.values())
+        self.program_status, self.program_of = {}, {}
+        for project_id, program_id, status in ProgramProject.objects.filter(
+            program__deleted_at__isnull=True
+        ).values_list("project_id", "program_id", "program__status"):
+            self.program_status[project_id] = status
+            self.program_of[project_id] = program_id
         # project leads who are still active members: who can be asked about a project's work
         self.active_leads = set(
             ProjectMember.objects.filter(
@@ -987,6 +995,7 @@ class Steward:
         """Active work that can't count (gate), work gone quiet (silent), and work past its date."""
         # every active item failing the gate where the gate is on, with its gaps: for housekeeping
         self.failing = {}
+        self.paused = defaultdict(list)
         silent_before = self.now - datetime.timedelta(days=rules.SILENT_DAYS)
         for row in self.open_rows.values():
             ws_id, issue_id = row["workspace_id"], row["id"]
@@ -1010,7 +1019,11 @@ class Steward:
             if self.excluded(ws_id) or self.is_noise(row):
                 continue
             subject = self.ref(row)
-            if violations:
+            if violations and routing.paused_only(violations):
+                # Fork addition: owned, dated and held back only by a pause. Pausing stops new work, not
+                # what's under way: asked once for the whole portfolio or program (pass_paused_work)
+                self.paused[self.scope_of(row)].append(row)
+            elif violations:
                 if routing.placement_only(violations):
                     # Fork addition: only where it sits is wrong, which the worker can't change
                     receiver = self.placement_receiver(ws_id, row["project_id"], violations)
@@ -1058,6 +1071,13 @@ class Steward:
                         )
                     )
 
+    def scope_of(self, row):
+        """Which pause holds an item back (steward_actions "paused_work"): its program's when that is
+        paused or cancelled, else its portfolio's."""
+        if self.program_status.get(row["project_id"]) in rules.CLOSED_PROGRAM:
+            return ("program", self.program_of[row["project_id"]])
+        return ("portfolio", row["workspace_id"])
+
     def _make_gate(self, receiver):
         # route=False: the receiver was worked out above, with the guide's own rule
         return lambda issue: guide.raise_gate_nudge(issue, self.ctx_for(issue), receiver_id=receiver, route=False)
@@ -1067,6 +1087,118 @@ class Steward:
 
     def _make_overdue(self, owner, issue_id, today):
         return lambda issue: raise_overdue(issue, owner, today, cycle=self.cycle_for(issue_id))
+
+    # ---------------------------------------------------------------- pass 1b: paused work
+    def pass_paused_work(self):
+        """Owned, dated work already under way where a portfolio or program is paused or closed: one
+        card per portfolio or program per pause, to whoever decides there (steward_actions), never one
+        per item. Once someone answered it ("Let them finish") it isn't raised again for that pause."""
+        self.paused_scopes, self.covered = {}, {}
+        if not self.paused:
+            return
+        program_ids = [sid for kind, sid in self.paused if kind == "program"]
+        portfolio_ids = [sid for kind, sid in self.paused if kind == "portfolio"]
+        programs = {
+            p.id: p
+            for p in Program.objects.filter(id__in=program_ids).select_related(
+                "workspace", "lead_project", "lead_project__workspace"
+            )
+        }
+        decided = steward_actions.episodes(portfolio_ids, program_ids)
+        for (kind, sid), rows in self.paused.items():
+            if kind == "program":
+                program = programs.get(sid)
+                if program is None or self.excluded(program.workspace_id):
+                    continue
+                profile = self.profile(program.workspace_id)
+                scope = steward_actions.program_scope(program, profile, decided.get((kind, sid)))
+            else:
+                profile, workspace = self.profile(sid), self.workspaces.get(sid)
+                if profile is None or workspace is None:
+                    continue
+                place = SimpleNamespace(id=sid, name=workspace["name"], slug=workspace["slug"])
+                scope = steward_actions.portfolio_scope(place, profile, decided.get((kind, sid)))
+            scope.rows = rows
+            self.paused_scopes[(kind, sid)] = scope
+        if not self.paused_scopes:
+            return
+        answered = set(
+            Nudge.objects.filter(
+                kind="paused_work",
+                key__in=[scope.key for scope in self.paused_scopes.values()],
+                resolved_at__isnull=False,
+            ).values_list("user_id", "key")
+        )
+        for scope in self.paused_scopes.values():
+            receiver = steward_actions.decider(scope)
+            if (receiver, scope.key) in answered:
+                continue
+            self.add(
+                Candidate(
+                    "paused_work",
+                    scope.key,
+                    receiver,
+                    (scope.name.lower(),),
+                    scope.name,
+                    self._make_paused_work(scope, receiver),
+                )
+            )
+        self.find_covered()
+
+    def _make_paused_work(self, scope, receiver):
+        return lambda _: steward_actions.raise_paused_work(scope, receiver)
+
+    def find_covered(self):
+        """Per-item cards that earlier steward runs raised about owned, dated work that was already
+        under way when its portfolio or program was paused. The scope's card covers them, so they are
+        settled once it exists (settle_covered) and don't count against the person's open list
+        meanwhile. A card about work someone started or planned there after the pause is not covered:
+        it was raised at that moment, and it stays (steward_actions.entered_since tells them apart)."""
+        by_scope = defaultdict(list)
+        for nudge in self.open_nudges:
+            row = self.open_rows.get(nudge.issue_id) if nudge.kind == "gate" and nudge.resolved_at is None else None
+            if row is None or not routing.paused_only(self.failing.get(nudge.issue_id, ())):
+                continue
+            scope = self.paused_scopes.get(self.scope_of(row))
+            if scope is not None:
+                by_scope[scope.key].append((nudge, row, scope))
+        for cards in by_scope.values():
+            since = cards[0][2].since
+            # with no decision to say when the pause began, everything there counts as already under way
+            new = (
+                steward_actions.entered_since([(row["id"], row["created_at"]) for _, row, _ in cards], since)
+                if since
+                else set()
+            )
+            for nudge, row, scope in cards:
+                if row["id"] not in new:
+                    self.covered[nudge.pk] = scope.key
+
+    def pending_covered(self):
+        """(Counter {user id: covered cards whose scope card doesn't exist yet}, {scope key: Counter
+        {user id: how many of that person's covered cards it replaces}}), for raise_chosen."""
+        pending, replaces = Counter(), defaultdict(Counter)
+        if not self.covered:
+            return pending, replaces
+        present = set(Nudge.objects.filter(key__in=set(self.covered.values())).values_list("key", flat=True))
+        for nudge in self.open_nudges:
+            key = self.covered.get(nudge.pk)
+            if key and key not in present:
+                pending[nudge.user_id] += 1
+                replaces[key][nudge.user_id] += 1
+        return pending, replaces
+
+    def settle_covered(self):
+        """Settle the covered per-item cards (find_covered) whose scope card now exists, whatever its
+        state: it is the one card about that work now."""
+        if self.dry_run or not self.covered:
+            return
+        present = set(Nudge.objects.filter(key__in=set(self.covered.values())).values_list("key", flat=True))
+        done = [pk for pk, key in self.covered.items() if key in present]
+        if done:
+            self.summary["resolved"] += Nudge.objects.filter(
+                pk__in=done, resolved_at__isnull=True, dismissed_at__isnull=True
+            ).update(resolved_at=timezone.now())
 
     # ---------------------------------------------------------------- pass 4: projects
     def pass_projects(self):
@@ -1465,7 +1597,10 @@ class Steward:
         """Per person: the new nudges to raise, most important first, one card per item. Already-open
         and snoozed gaps are not new. raise_chosen applies the cap and the ceiling."""
         still = [n for n in self.open_nudges if n.resolved_at is None]
-        self.open_count = Counter(n.user_id for n in still)
+        # cards a scope card is about to cover (find_covered) don't fill the person's list: a full list
+        # of them must not keep out the one card that replaces them (raise_chosen counts them back in
+        # until that card exists)
+        self.open_count = Counter(n.user_id for n in still if n.pk not in self.covered)
         open_keys = {(n.user_id, n.key) for n in still}
         open_items = {(n.user_id, n.issue_id) for n in still if n.kind in ITEM_KINDS}
         # Fork addition: a batch summary (guide.raise_cycle_gaps: "6 items in S1 can't count yet") is
@@ -1525,7 +1660,7 @@ class Steward:
         return Counter(
             dict(
                 Nudge.objects.filter(created_at__gte=start, level=NudgeLevel.ACTION)
-                .exclude(kind__in=NOT_ESCALATED)
+                .exclude(kind__in=NOT_ASKS)
                 .order_by()
                 .values("user_id")
                 .annotate(n=Count("id"))
@@ -1561,35 +1696,41 @@ class Steward:
         # Fork addition: the cap is per person per day, not per run: a second run the same day (by
         # hand, after the daily one) only tops up to it
         already = self.raised_today()
+        # Fork addition: covered cards (find_covered) are left out of open_count, so a full list of
+        # them can't keep out the scope card that replaces them. They still fill the list until that
+        # card exists, so the scope card goes first and the room for the rest is counted with them.
+        pending, replaces = self.pending_covered()
         raised_by_kind = Counter()
         people = 0
         for user_id, picked in chosen.items():
+            picked.sort(key=lambda c: 0 if replaces.get(c.key, {}).get(user_id) else 1)
             raised = 0
-            room = min(
-                max(0, self.cap - already.get(user_id, 0)),
-                max(0, OPEN_CEILING - self.open_count.get(user_id, 0)),
-            )
+            day_room = max(0, self.cap - already.get(user_id, 0))
             for index, c in enumerate(picked):
-                if raised >= room:
+                frees = replaces.get(c.key, {}).get(user_id, 0)
+                full = self.open_count.get(user_id, 0) + raised + pending[user_id] >= OPEN_CEILING
+                if raised >= day_room or (full and not frees):
                     self.summary["held"] += len(picked) - index
                     break
                 if self.dry_run:
                     self.summary["would_raise"].append(
                         {"user_id": str(user_id), "kind": c.kind, "key": c.key, "subject": c.subject}
                     )
+                    made = True
+                else:
+                    target = None
+                    if c.target:
+                        if c.target not in targets:
+                            targets.update(self.load_targets([c]))
+                        target = targets.get(c.target)
+                        if target is None:
+                            continue  # gone since the snapshot
+                    made = self.safely(c.make, target)
+                if made:
                     raised += 1
                     raised_by_kind[c.kind] += 1
-                    continue
-                target = None
-                if c.target:
-                    if c.target not in targets:
-                        targets.update(self.load_targets([c]))
-                    target = targets.get(c.target)
-                    if target is None:
-                        continue  # gone since the snapshot
-                if self.safely(c.make, target):
-                    raised += 1
-                    raised_by_kind[c.kind] += 1
+                    for other, n in replaces.pop(c.key, {}).items():
+                        pending[other] -= n  # settle_covered closes them after this
             people += int(raised > 0)
         self.summary["raised"] = sum(raised_by_kind.values())
         self.summary["by_kind"] = dict(raised_by_kind)

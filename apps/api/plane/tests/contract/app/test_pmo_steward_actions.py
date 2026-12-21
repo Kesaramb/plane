@@ -4,7 +4,8 @@
 #   GET  /api/pmo/nudges/            lists what the daily steward raised for you
 #   POST /api/pmo/nudges/<id>/act/   its buttons: mark_reviewed, set_portfolio_owner, the silent
 #                                    card's "Still on it" (still_on_it: an answer, not a snooze),
-#                                    and a late project's "New end" (retarget_project)
+#                                    a late project's "New end" (retarget_project), and a paused
+#                                    portfolio's "Let them finish" (let_finish)
 #
 # The steward only raises nudges; everything a person does with them goes through the same
 # endpoints as the guide's own cards, so these check that the new buttons work end to end.
@@ -121,3 +122,33 @@ class TestStewardButtons:
         assert decision.kind == "retarget" and decision.decided_by_id == create_user.id
         nudge.refresh_from_db()
         assert nudge.resolved_at is not None
+
+    def test_let_them_finish_settles_a_paused_portfolio_card_for_this_pause(self, session_client, create_user, acme):
+        PortfolioProfile.objects.filter(workspace=acme).update(status="paused", last_reviewed_at=timezone.now())
+        pause = Decision.objects.create(workspace=acme, kind="pause", decided_by=create_user)
+        proj = w.project(acme, "Acme Launch", "ACM", lead=create_user)
+        items = [
+            w.item(proj, f"Task {n}", "started", owners=[create_user], due=timezone.localdate() + DAY) for n in range(2)
+        ]
+        steward.run()
+        listed = [n for n in session_client.get(LIST).json()["nudges"] if n["kind"] == "paused_work"]
+        assert [n["title"] for n in listed] == ["Acme is paused, but 2 items there are still in progress"]
+        assert [a["id"] for a in listed[0]["actions"]] == ["let_finish", "open"]
+        nudge = Nudge.objects.get(user=create_user, kind="paused_work")
+        assert nudge.key == f"paused_work:portfolio:{acme.id}:{pause.id}"
+
+        response = session_client.post(act_url(nudge), {"action": "let_finish"}, format="json")
+
+        assert response.status_code == 200
+        assert response.json()["message"] == (
+            "Okay: the work already under way there can finish, and the PMO won't ask about it again."
+        )
+        nudge.refresh_from_db()
+        assert nudge.resolved_at is not None
+        assert not Decision.objects.exclude(pk=pause.pk).exists()  # nothing recorded, nothing blocked
+        for issue in items:
+            issue.refresh_from_db()
+            assert issue.state.group == "started"
+        steward.run()  # the next night: not asked again for this pause
+        assert not Nudge.objects.filter(kind="paused_work", resolved_at__isnull=True).exists()
+        assert Nudge.objects.filter(kind="paused_work").count() == 1

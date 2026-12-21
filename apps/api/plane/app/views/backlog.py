@@ -9,7 +9,7 @@ import datetime
 import json
 import logging
 
-from django.db.models import Count, Exists, Max, OuterRef
+from django.db.models import Count, Exists, OuterRef
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.parsers import JSONParser
@@ -21,8 +21,6 @@ from plane.app.views.pmo_guide import not_json
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.db.models import (
     CycleIssue,
-    Decision,
-    DecisionKind,
     EstimatePoint,
     FocusBlock,
     FocusOutcome,
@@ -350,15 +348,7 @@ def _places(items):
     )
     target_names = dict(Workspace.objects.filter(id__in=targets).values_list("id", "name")) if targets else {}
     # when each duplicate was folded (gate.merged_at): only work created after it is "new work" there
-    merged_at = {ws: p.updated_at for ws, p in folded.items()}
-    if folded:
-        merged_at.update(
-            Decision.objects.filter(workspace_id__in=list(folded), kind=DecisionKind.MERGE)
-            .order_by()
-            .values("workspace_id")
-            .annotate(latest=Max("created_at"))
-            .values_list("workspace_id", "latest")
-        )
+    merged_at = gate.merge_times(folded.values())
     # an Ops Desk in an intake workspace holds approved ops; the kind decides nothing anywhere else
     intake = {ws for ws, p in profiles.items() if p.kind == PortfolioKind.INTAKE}
     project_kinds = (

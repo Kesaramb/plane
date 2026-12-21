@@ -58,7 +58,7 @@ import datetime
 import uuid
 
 from django.conf import settings
-from django.db.models import Q
+from django.db.models import Count, Max, Q
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -74,6 +74,7 @@ from plane.db.models import (
     ProjectMember,
     ProjectProfile,
     State,
+    User,
     Workspace,
 )
 
@@ -112,15 +113,41 @@ def workspace_mode(workspace_id):
 
 
 def merged_at(profile):
-    """When a folded duplicate was folded: the latest "merge" decision recorded for it, else the
-    last time its profile changed. Work created before then is not "new work" (rules.py)."""
-    decided = (
-        Decision.objects.filter(workspace_id=profile.workspace_id, kind=DecisionKind.MERGE)
-        .order_by("-created_at")
-        .values_list("created_at", flat=True)
-        .first()
+    """When a folded duplicate was folded (PortfolioProfile.merged_at). Work created before then is
+    not "new work" (rules.py).
+
+    Fork addition: the stored time, which nothing but a fold moves. A profile folded before the field
+    existed and never filled falls back to its latest "merge" decision, and to nothing else: the
+    profile's updated_at moves with every unrelated edit, which would un-flag new work. With neither,
+    the fold time is unknown and existing work is not held against it (rules._merged_before)."""
+    if profile.merged_at:
+        return profile.merged_at
+    return latest_merges([profile.workspace_id]).get(profile.workspace_id)
+
+
+def latest_merges(workspace_ids):
+    """{workspace id: when its latest "merge" decision was recorded}, in one query. Only for folded
+    profiles whose merged_at is empty (see merged_at)."""
+    ids = list(workspace_ids)
+    if not ids:
+        return {}
+    return dict(
+        Decision.objects.filter(workspace_id__in=ids, kind=DecisionKind.MERGE)
+        .order_by()
+        .values("workspace_id")
+        .annotate(latest=Max("created_at"))
+        .values_list("workspace_id", "latest")
     )
-    return decided or profile.updated_at
+
+
+def merge_times(profiles):
+    """{workspace id: fold time} for the folded ones among `profiles` (merged_at, else the latest
+    "merge" decision). The rollup, the steward and the backlog read many profiles at once; the
+    decision log is only read for profiles whose merged_at is empty."""
+    folded = [p for p in profiles if p.merged_into_id and p.merged_into_id != p.workspace_id]
+    times = {p.workspace_id: p.merged_at for p in folded if p.merged_at}
+    times.update(latest_merges(p.workspace_id for p in folded if not p.merged_at))
+    return times
 
 
 def place_context(workspace_id, project_id=None):
@@ -260,6 +287,50 @@ def can_autoassign(actor_id, via_api, project_id):
     return actor_id is not None and not via_api and autofix_will_run() and is_member(actor_id, project_id)
 
 
+# Fork addition: Plane's onboarding seed is left alone. Every new workspace gets a starter project,
+# two cycles and a handful of "1. Create Projects 🎯" items from a background task, with no one
+# acting. The guide doesn't fill or ask about these (dating them would leave every new workspace
+# with overdue boilerplate a few weeks later), so enforce must not let a gap through on the promise
+# that the guide fills it. Both sides ask is_seed_item(), so they can't disagree. An ordinary title
+# costs no query; the bot lookup runs only when nobody is acting, which a person's request never is.
+def bot_ids(user_ids):
+    ids = [uid for uid in user_ids if uid]
+    return set(User.objects.filter(id__in=ids, is_bot=True).values_list("id", flat=True)) if ids else set()
+
+
+def starter_project(project_id, exclude_id=None, plus_seeds=0):
+    """Whether every item in the project is Plane's onboarding boilerplate. exclude_id and plus_seeds
+    let the gate ask before a write: leave out the item being saved, and count it as a seed item."""
+    items = Issue.issue_objects.filter(project_id=project_id)
+    if exclude_id:
+        items = items.exclude(pk=exclude_id)
+    counts = items.aggregate(total=Count("id"), seeds=Count("id", filter=Q(name__in=sorted(rules.SEED_ISSUE_TITLES))))
+    return rules.is_starter_project((counts["total"] or 0) + plus_seeds, (counts["seeds"] or 0) + plus_seeds)
+
+
+def is_seed_item(name, project_id, created_by_id, actor_id, bots=None, unsaved=False, item_id=None):
+    """Plane's onboarding seed, which the guide leaves alone: put in place by a bot with nobody acting,
+    or one of the starter items in a project that holds nothing else.
+
+    unsaved: asked by the gate before the write, about an item that will be saved under `name`
+    (item_id: its id when it exists already, else None for a new one).
+    """
+    if not actor_id and created_by_id and created_by_id in (bots if bots is not None else bot_ids([created_by_id])):
+        return True
+    if not rules.is_seed_title(name):
+        return False
+    if unsaved:
+        return starter_project(project_id, exclude_id=item_id, plus_seeds=1)
+    return starter_project(project_id)
+
+
+def is_seed_cycle(cycle, actor_id, bots=None):
+    """A cycle Plane's onboarding seed made, with nobody acting: the guide leaves its items alone."""
+    if actor_id or not cycle.created_by_id:
+        return False
+    return cycle.created_by_id in (bots if bots is not None else bot_ids([cycle.created_by_id]))
+
+
 def _as_date(value):
     """A date from a date or an ISO string (the PMO's commands pass dates as text)."""
     if isinstance(value, datetime.datetime):
@@ -367,7 +438,12 @@ def guard_issue_write(serializer, attrs, assignee_field):
         created_at = instance.created_at if instance is not None else None
         violations = rules.gate_violations(len(assignees), bool(due), ctx, action, created_at=created_at)
         # An unowned item started by a member is not refused: the guide makes the starter its owner.
-        if rules.NO_ASSIGNEE in violations and can_autoassign(actor_id, via_api, project_id):
+        # Fork addition: unless it is one of Plane's starter items, which the guide leaves alone.
+        if (
+            rules.NO_ASSIGNEE in violations
+            and can_autoassign(actor_id, via_api, project_id)
+            and not _seed_before_write(attrs, instance, project_id, actor_id)
+        ):
             violations.remove(rules.NO_ASSIGNEE)
         if violations:
             label = ref(instance) if instance is not None else f'"{attrs.get("name") or "new item"}"'
@@ -400,6 +476,14 @@ def guard_issue_write(serializer, attrs, assignee_field):
         )
         _refuse(actor_id, project, instance, message, broken)
     return attrs
+
+
+def _seed_before_write(attrs, instance, project_id, actor_id):
+    """is_seed_item() for the item a create or update is about to save, under the name it will have."""
+    name = attrs["name"] if "name" in attrs else (instance.name if instance is not None else None)
+    created_by_id = instance.created_by_id if instance is not None else actor_id
+    item_id = instance.pk if instance is not None else None
+    return is_seed_item(name, project_id, created_by_id, actor_id, unsaved=True, item_id=item_id)
 
 
 def _short_reasons(violations, count, ctx):
@@ -463,30 +547,42 @@ def guard_cycle_add(cycle, issue_ids):
     from . import guide
 
     cycle_end = guide.cycle_last_day(cycle)
+    actor_id, _ = guide.current_actor()
     already = set(CycleIssue.objects.filter(cycle_id=cycle.id).values_list("issue_id", flat=True))
     refused = []
-    items = Issue.issue_objects.filter(
-        id__in=issue_ids, project_id=cycle.project_id, state__group__in=rules.OPEN_GROUPS
-    ).select_related("project")
+    items = list(
+        Issue.issue_objects.filter(
+            id__in=issue_ids, project_id=cycle.project_id, state__group__in=rules.OPEN_GROUPS
+        ).select_related("project")
+    )
+    bots = None
     for issue in items:
         if issue.id in already:
             continue
         verdict = evaluate(issue, ctx, action=rules.CYCLE)
         violations = list(verdict["violations"])
         if rules.NO_DUE_DATE in violations and can_autodate(cycle_end, issue.start_date):
-            violations.remove(rules.NO_DUE_DATE)
+            # Fork addition: the guide won't date Plane's starter items (is_seed_item), so neither
+            # may the gate let them in undated. With nobody acting, one lookup covers the batch.
+            if bots is None:
+                creators = {cycle.created_by_id} | {item.created_by_id for item in items}
+                bots = bot_ids(creators) if not actor_id else set()
+            seed = is_seed_cycle(cycle, actor_id, bots) or is_seed_item(
+                issue.name, issue.project_id, issue.created_by_id, actor_id, bots
+            )
+            if not seed:
+                violations.remove(rules.NO_DUE_DATE)
         if violations:
             refused.append((ref(issue), violations, len(verdict["assignee_ids"])))
     if not refused:
         return None
     message = cycle_refusal(cycle, refused)
-    actor_id, _ = guide.current_actor()
     guide.raise_refusal(actor_id, cycle.project, None, message)
     return message
 
 
 def guard_new_item_in_cycle(
-    cycle, project, assignee_count, target_date, label, state_group=None, start_date=None
+    cycle, project, assignee_count, target_date, label, state_group=None, start_date=None, name=None, actor_id=_UNSET
 ):
     """Draft conversion and pmo_create: the refusal for a not-yet-created item that would go
     straight into `cycle`, or None. Checked before anything is written, so a refusal never
@@ -494,6 +590,8 @@ def guard_new_item_in_cycle(
 
     state_group: the group of the state the item will be created in, when known. A done or
     cancelled item joining a cycle is history, not active work, as in guard_cycle_add.
+    name: the item's title, and actor_id: who will be acting when it joins the cycle (by default
+    whoever is acting now), so a starter item the guide won't date isn't let in undated either.
     """
     if not is_live_cycle(cycle):
         return None
@@ -506,17 +604,27 @@ def guard_new_item_in_cycle(
 
     violations = rules.gate_violations(assignee_count, bool(target_date), ctx, rules.CYCLE)
     if rules.NO_DUE_DATE in violations and can_autodate(guide.cycle_last_day(cycle), start_date):
-        violations.remove(rules.NO_DUE_DATE)
+        if actor_id is _UNSET:
+            actor_id = guide.current_actor()[0]
+        # the new item is created by whoever is acting (see is_seed_item)
+        seed = is_seed_cycle(cycle, actor_id) or (
+            name is not None and is_seed_item(name, project.id, actor_id, actor_id, unsaved=True)
+        )
+        if not seed:
+            violations.remove(rules.NO_DUE_DATE)
     return cycle_refusal(cycle, [(label, violations, assignee_count)]) if violations else None
 
 
-def check_planned(issue, new_state, assignee_ids, target_date, cycle=None, start_date=_UNSET):
+def check_planned(
+    issue, new_state, assignee_ids, target_date, cycle=None, start_date=_UNSET, name=_UNSET, actor_id=_UNSET
+):
     """The PMO's own commands (pmo_update): the refusal for this combined change, or None.
 
     pmo_update applies state, dates, assignees and cycle one after another, so the gate is asked
     once about the final result before anything is written. Commands act for a manager through
     the admin connector, so nobody is made the owner automatically. `cycle` is the cycle the
-    command moves the item into (out of any other); start_date its start date after the change.
+    command moves the item into (out of any other); start_date its start date after the change,
+    name its title after the change, and actor_id who the command acts as when it moves the item.
     """
     ctx = item_context(issue)
     if ctx["mode"] != "enforce":
@@ -543,7 +651,15 @@ def check_planned(issue, new_state, assignee_ids, target_date, cycle=None, start
             from . import guide
 
             if can_autodate(guide.cycle_last_day(cycle), start):
-                violations.remove(rules.NO_DUE_DATE)
+                # Fork addition: not for Plane's starter items, which the guide won't date.
+                if actor_id is _UNSET:
+                    actor_id = guide.current_actor()[0]
+                final_name = issue.name if name is _UNSET else name
+                seed = is_seed_cycle(cycle, actor_id) or is_seed_item(
+                    final_name, issue.project_id, issue.created_by_id, actor_id, unsaved=True, item_id=issue.pk
+                )
+                if not seed:
+                    violations.remove(rules.NO_DUE_DATE)
         return rules.refusal_message(label, violations, count, ctx, action=action) if violations else None
     # Already active work: only an item that is still active once the change is applied has to
     # keep its owner and due date (taking it out of progress and unassigning it at once is fine).

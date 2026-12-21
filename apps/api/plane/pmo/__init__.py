@@ -13,7 +13,8 @@
 #                       workspace is created — on every write path, not just one form.
 #   steward.py          the daily pass that finds gaps nobody acted on and asks their owner.
 #   steward_actions.py  the steward's own cards and buttons: a finite project past its end date,
-#                       and the five core teams.
+#                       the five core teams, and work still under way in a paused portfolio or
+#                       program (one card per pause, "Let them finish").
 #   hierarchy.py        the Portfolio → Program → Project/Desk → Cycle → Work Item rollup the
 #                       three review meetings run from, and who may see which part of it.
 #   decisions.py        recording the meetings' decisions (pause, kill, retarget, …) and applying

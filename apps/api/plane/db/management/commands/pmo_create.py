@@ -371,6 +371,8 @@ class Command(BaseCommand):
                 f'"{name}"',
                 state_group=state.group if state else None,
                 start_date=p.get("start_date") or None,
+                name=name,
+                actor_id=owner.id if owner else None,
             )
             if refusal:
                 left_out = [u.display_name for u in assignees if u.id not in owners]

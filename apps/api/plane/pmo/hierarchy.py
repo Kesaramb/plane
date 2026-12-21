@@ -54,7 +54,7 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, Exists, F, IntegerField, Max, OuterRef, Q, Subquery, Value
+from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -62,7 +62,6 @@ from plane.db.models import (
     Cycle,
     CycleIssue,
     Decision,
-    DecisionKind,
     Issue,
     IssueAssignee,
     IssueRelation,
@@ -737,19 +736,9 @@ class _Rollup:
         self.project_profiles = {
             pp.project_id: pp for pp in ProjectProfile.objects.filter(project_id__in=self.projects)
         }
-        # When each folded duplicate was folded: only work created after it is "new work" there (rules.py).
-        merged = {
-            ws_id: p.updated_at for ws_id, p in self.profiles.items() if p.merged_into_id and p.merged_into_id != ws_id
-        }
-        if merged:
-            merged.update(
-                Decision.objects.filter(workspace_id__in=list(merged), kind=DecisionKind.MERGE)
-                .order_by()
-                .values("workspace_id")
-                .annotate(latest=Max("created_at"))
-                .values_list("workspace_id", "latest")
-            )
-        self.merged_at = merged
+        # When each folded duplicate was folded (gate.merged_at): only work created after it is "new
+        # work" there (rules.py).
+        self.merged_at = gate.merge_times(self.profiles.values())
 
         self.programs = list(Program.objects.filter(workspace_id__in=ws_ids).order_by("code"))
         self.facts = program_facts_bulk(self.programs)

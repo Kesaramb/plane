@@ -247,6 +247,7 @@ class WorkspaceDraftIssueViewSet(BaseViewSet):
                         f'"{data.get("name") or draft_issue.name}"',
                         state_group=state.group if state is not None else None,
                         start_date=data.get("start_date"),
+                        name=data.get("name") or draft_issue.name,
                     )
                     if refusal:
                         return Response({"error": refusal}, status=status.HTTP_400_BAD_REQUEST)

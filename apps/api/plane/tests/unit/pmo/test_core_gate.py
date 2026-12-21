@@ -768,6 +768,110 @@ class TestEnforceWithoutTheGuide:
         assert "no due date" in response.json()["error"]
 
 
+class TestStarterItems:
+    """Plane's onboarding items, which the guide leaves alone. Enforce lets a gap through only on the
+    promise that the guide fills it, so for these it must not: both sides ask gate.is_seed_item()."""
+
+    SEED = "1. Create Projects 🎯"
+
+    def test_an_unowned_starter_item_is_not_let_through_since_nothing_will_own_it(
+        self, session_client, create_user, workspace, project, guide_calls, django_capture_on_commit_callbacks
+    ):
+        from plane.pmo import gate
+
+        portfolio(workspace, "enforce")
+        seed = item(project, due=timezone.localdate(), name=self.SEED)
+        item(project, due=timezone.localdate(), name="2. Invite your team 🤜🤛")
+        assert guide._is_seed(seed, create_user.id)  # the guide would leave it unowned
+        with django_capture_on_commit_callbacks(execute=True):
+            response = session_client.patch(
+                issue_url(project, seed), {"state_id": str(project.states["started"].id)}, format="json"
+            )
+        assert response.status_code == 400, response.content
+        assert "nobody owns it" in json.dumps(response.json())
+        seed.refresh_from_db()
+        assert seed.state.group == "unstarted" and not owners_of(seed)
+        # once the project holds real work, the starter items are ordinary items: let through and owned
+        item(project, name="Write the launch plan")
+        assert not gate.is_seed_item(seed.name, project.id, seed.created_by_id, create_user.id)
+        with django_capture_on_commit_callbacks(execute=True):
+            response = session_client.patch(
+                issue_url(project, seed), {"state_id": str(project.states["started"].id)}, format="json"
+            )
+        assert response.status_code == 204, response.content
+        run_guide(guide_calls)
+        assert owners_of(seed) == {create_user.id}
+
+    def test_renaming_a_starter_item_as_it_starts_is_judged_by_its_new_name(
+        self, session_client, create_user, workspace, project, guide_calls, django_capture_on_commit_callbacks
+    ):
+        portfolio(workspace, "enforce")
+        seed = item(project, due=timezone.localdate(), name=self.SEED)
+        payload = {"state_id": str(project.states["started"].id), "name": "Create the Acme projects"}
+        with django_capture_on_commit_callbacks(execute=True):
+            response = session_client.patch(issue_url(project, seed), payload, format="json")
+        assert response.status_code == 204, response.content
+        run_guide(guide_calls)
+        assert owners_of(seed) == {create_user.id}
+
+    def test_an_undated_starter_item_stays_out_of_a_cycle(self, session_client, create_user, workspace, project):
+        portfolio(workspace, "enforce")
+        cycle = live_cycle(project, create_user)
+        seed = item(project, owners=[create_user], name=self.SEED)
+        response = session_client.post(cycle_add_url(project, cycle), {"issues": [str(seed.id)]}, format="json")
+        assert response.status_code == 400
+        assert "no due date" in response.json()["error"]
+        assert not CycleIssue.objects.filter(cycle=cycle).exists()
+
+    def test_pmo_create_of_a_starter_item_into_a_cycle_needs_a_date(self, create_user, workspace, project):
+        portfolio(workspace, "enforce")
+        cycle = live_cycle(project, create_user)
+        payload = {
+            "workspace": workspace.slug,
+            "project_id": str(project.id),
+            "name": self.SEED,
+            "assignees": [create_user.email],
+            "cycle_id": str(cycle.id),
+        }
+        with pytest.raises(CommandError) as err:
+            call_command("pmo_create", kind="work_item", payload=json.dumps(payload))
+        assert "no due date" in str(err.value)
+        assert not Issue.objects.filter(name=self.SEED).exists()
+
+    def test_pmo_update_into_a_cycle_judges_the_starter_item_as_the_guide_will(self, create_user, workspace, project):
+        portfolio(workspace, "enforce")
+        cycle = live_cycle(project, create_user)
+        seed = item(project, owners=[create_user], name=self.SEED)
+        payload = {"ref": f"ACM-{seed.sequence_id}", "workspace": workspace.slug, "cycle": cycle.name}
+        with pytest.raises(CommandError) as err:
+            call_command("pmo_update", kind="work_item", payload=json.dumps(payload))
+        assert "no due date" in str(err.value)
+        payload["name"] = "Create the Acme projects"  # no longer a starter item once renamed
+        call_command("pmo_update", kind="work_item", payload=json.dumps(payload))
+        assert CycleIssue.objects.filter(cycle=cycle, issue=seed).exists()
+
+    def test_ordinary_items_cost_no_extra_query(
+        self, monkeypatch, session_client, create_user, workspace, project, guide_calls
+    ):
+        from plane.pmo import gate
+
+        def no(*args, **kwargs):
+            raise AssertionError("an ordinary title must not look up the project's items")
+
+        monkeypatch.setattr(gate, "starter_project", no)
+        monkeypatch.setattr(gate, "bot_ids", no)
+        portfolio(workspace, "enforce")
+        cycle = live_cycle(project, create_user)
+        dated = item(project, due=timezone.localdate())
+        response = session_client.patch(
+            issue_url(project, dated), {"state_id": str(project.states["started"].id)}, format="json"
+        )
+        assert response.status_code == 204, response.content
+        owned = item(project, owners=[create_user], name="Owned")
+        response = session_client.post(cycle_add_url(project, cycle), {"issues": [str(owned.id)]}, format="json")
+        assert response.status_code == 201, response.content
+
+
 class TestNewItemsStraightIntoACycle:
     def test_pmo_create_counts_only_assignees_who_can_own_the_work(self, create_user, mate, workspace, project):
         portfolio(workspace, "enforce")
@@ -926,14 +1030,19 @@ class TestPlacementEdges:
         assert refused.status_code == 400
         assert "folded into Acme" in json.dumps(refused.json())
 
-    def test_merged_at_is_the_merge_decision_else_the_last_profile_change(self, create_user, workspace):
+    def test_merged_at_is_the_stored_fold_time_else_the_merge_decision(self, create_user, workspace):
         from plane.db.models import Decision
         from plane.pmo import gate
 
         canonical = Workspace.objects.create(name="Acme", slug="acme", owner=create_user)
         portfolio(canonical)
         profile = portfolio(workspace, merged_into=canonical)
-        assert gate.place_context(workspace.id)["merged_at"] == profile.updated_at
+        assert profile.merged_at is not None
+        assert gate.place_context(workspace.id)["merged_at"] == profile.merged_at
+        # a profile folded before the field existed falls back to its merge decision, and never to
+        # updated_at, which moves with every unrelated edit
+        PortfolioProfile.objects.filter(pk=profile.pk).update(merged_at=None)
+        assert gate.place_context(workspace.id)["merged_at"] is None
         decision = Decision.objects.create(workspace=workspace, kind="merge")
         assert gate.place_context(workspace.id)["merged_at"] == decision.created_at
 
@@ -989,6 +1098,103 @@ class TestPlacementEdges:
         assert response.status_code == 400
         text = json.dumps(response.json())
         assert "intake workspace" in text and "Ops Desk project if it's approved ops" in text
+
+
+class TestFoldTime:
+    """PortfolioProfile.merged_at: set by a fold, kept by every other save."""
+
+    @pytest.fixture
+    def acme(self, create_user):
+        target = Workspace.objects.create(name="Acme", slug="acme", owner=create_user)
+        portfolio(target)
+        return target
+
+    def test_set_on_fold_kept_on_unrelated_saves_cleared_on_unfold(self, create_user, workspace, acme):
+        profile = portfolio(workspace)
+        assert profile.merged_at is None
+        profile.merged_into = acme
+        profile.save()
+        folded_at = profile.merged_at
+        assert folded_at is not None
+        again = PortfolioProfile.objects.get(pk=profile.pk)
+        assert again.merged_at == folded_at
+        again.work_gate = "enforce"
+        again.save()
+        again.notes = "Reviewed."
+        again.save(update_fields=["notes"])
+        assert PortfolioProfile.objects.get(pk=profile.pk).merged_at == folded_at
+        again.merged_into = None
+        again.save(update_fields=["merged_into"])
+        assert PortfolioProfile.objects.get(pk=profile.pk).merged_at is None
+
+    def test_re_set_when_the_target_changes(self, create_user, workspace, acme):
+        nova = Workspace.objects.create(name="Nova", slug="nova", owner=create_user)
+        portfolio(nova)
+        profile = portfolio(workspace, merged_into=acme)
+        first = profile.merged_at
+        PortfolioProfile.objects.filter(pk=profile.pk).update(merged_at=first - datetime.timedelta(days=30))
+        profile = PortfolioProfile.objects.get(pk=profile.pk)
+        profile.merged_into = nova
+        profile.save()
+        assert PortfolioProfile.objects.get(pk=profile.pk).merged_at > first - datetime.timedelta(days=1)
+
+    def test_a_profile_loaded_without_the_field_does_not_guess(self, create_user, workspace, acme):
+        profile = portfolio(workspace, merged_into=acme)
+        folded_at = profile.merged_at
+        partial = PortfolioProfile.objects.only("id", "work_gate").get(pk=profile.pk)
+        partial.work_gate = "enforce"
+        partial.save(update_fields=["work_gate"])
+        assert PortfolioProfile.objects.get(pk=profile.pk).merged_at == folded_at
+
+    def test_the_migration_fills_it_from_the_merge_decision_else_the_last_change(self, create_user, workspace, acme):
+        import importlib
+
+        from django.apps import apps
+
+        from plane.db.models import Decision
+
+        migration = importlib.import_module("plane.db.migrations.0131_portfolioprofile_merged_at")
+        decided = portfolio(workspace, merged_into=acme)
+        nova = Workspace.objects.create(name="Nova", slug="nova", owner=create_user)
+        undecided = portfolio(nova, merged_into=acme)
+        PortfolioProfile.objects.filter(pk__in=[decided.pk, undecided.pk]).update(merged_at=None)
+        Decision.objects.create(workspace=workspace, kind="merge")
+        latest = Decision.objects.create(workspace=workspace, kind="merge")
+        Decision.objects.create(workspace=workspace, kind="merge", deleted_at=timezone.now())
+        migration.fill_merged_at(apps, None)
+        assert PortfolioProfile.objects.get(pk=decided.pk).merged_at == latest.created_at
+        undecided = PortfolioProfile.objects.get(pk=undecided.pk)
+        assert undecided.merged_at == undecided.updated_at
+        assert PortfolioProfile.objects.get(workspace=acme).merged_at is None
+
+    def test_folding_by_the_button_is_stable_after_later_profile_edits(
+        self, session_client, create_user, workspace, acme, project
+    ):
+        """The reviewer's case: fold a duplicate with the card's button, start new work there, then
+        save the profile again. The new work must still read as work in a folded duplicate."""
+        from plane.db.models import Decision
+        from plane.pmo import gate
+        from plane.tests.unit.pmo.hierarchy_world import make_admin
+
+        admin = make_admin(create_user)
+        profile = portfolio(workspace, kind="intake")
+        nudge = Nudge.objects.create(
+            user=admin,
+            key=f"merge_into:{workspace.id}",
+            kind="merge_into",
+            title="Fold it",
+            workspace=workspace,
+        )
+        guide._act_merge_into(nudge, admin, str(acme.id))
+        profile.refresh_from_db()
+        assert profile.merged_into_id == acme.id and profile.merged_at is not None
+        decision = Decision.objects.get(workspace=workspace, kind="merge")
+        assert decision.changes == {"merged_into": [None, "acme"]} and decision.decided_by_id == admin.id
+        later = item(project, owners=[admin], due=timezone.localdate())
+        profile.notes = "Checked after the fold."
+        profile.save()
+        ctx = gate.place_context(workspace.id, project.id)
+        assert rules.gate_violations(1, True, ctx, rules.START, created_at=later.created_at) == [rules.MERGED_DUPLICATE]
 
 
 # ---------------------------------------------------------------------------------------
@@ -1169,3 +1375,59 @@ class TestQuietMoments:
             added[label] = write(item(project, name=f"B {label}"), change()) - baseline
         assert all(added[label] <= budget[label] for label in budget), added
         assert all(added[label] >= 0 for label in budget), added
+
+
+# ---------------------------------------------------------------------------------------
+# work moved into a live cycle after a pause, through Plane's own endpoint (round-2 re-review)
+# ---------------------------------------------------------------------------------------
+class TestMovedIntoALiveCycleAfterAPause:
+    def test_the_steward_keeps_the_card_raised_when_it_was_moved(
+        self,
+        session_client,
+        create_user,
+        workspace,
+        project,
+        guide_calls,
+        monkeypatch,
+        django_capture_on_commit_callbacks,
+    ):
+        # Plane moves an item from one cycle to another by re-pointing its CycleIssue row, so the row
+        # keeps its old created_at; the steward reads the move from Plane's activity log instead
+        from plane.app.views.cycle import issue as cycle_views
+        from plane.db.models import Decision, IssueActivity, Nudge
+        from plane.pmo import steward
+
+        # Plane's activity task, run in place of the worker
+        monkeypatch.setattr(cycle_views.issue_activity, "delay", cycle_views.issue_activity.run)
+
+        portfolio(workspace, "guide", status="paused", owner=create_user)
+        long_ago = timezone.now() - datetime.timedelta(days=10)
+        finished = Cycle.objects.create(
+            name="AC-S0",
+            project=project,
+            workspace=workspace,
+            owned_by=create_user,
+            start_date=long_ago,
+            end_date=long_ago + datetime.timedelta(days=4),
+        )
+        live = live_cycle(project, create_user)
+        running = item(project, "started", owners=[create_user], due=timezone.localdate() + datetime.timedelta(days=3))
+        rolled = item(project, owners=[create_user], due=timezone.localdate() + datetime.timedelta(days=5))
+        Issue.objects.filter(pk__in=[running.pk, rolled.pk]).update(created_at=long_ago)
+        row = CycleIssue.objects.create(cycle=finished, issue=rolled, project=project, workspace=workspace)
+        CycleIssue.objects.filter(pk=row.pk).update(created_at=long_ago)
+        decision = Decision.objects.create(workspace=workspace, kind="pause", decided_by=create_user)
+        Decision.objects.filter(pk=decision.pk).update(created_at=timezone.now() - datetime.timedelta(days=2))
+        with django_capture_on_commit_callbacks(execute=True):
+            response = session_client.post(cycle_add_url(project, live), {"issues": [str(rolled.id)]}, format="json")
+        assert response.status_code == 201, response.content
+        row.refresh_from_db()
+        assert row.cycle_id == live.id and row.created_at <= long_ago  # re-pointed, not re-created
+        assert IssueActivity.objects.filter(issue=rolled, field="cycles", new_identifier=live.id).exists()
+        run_guide(guide_calls)
+        moment = Nudge.objects.get(key=f"gate:{rolled.id}")
+        assert moment.is_open
+        steward.run()
+        moment.refresh_from_db()
+        assert moment.is_open  # planned since the pause: its own card stays
+        assert Nudge.objects.filter(kind="paused_work", resolved_at__isnull=True).exists()
