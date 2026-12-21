@@ -29,7 +29,8 @@
 # THE TOKEN NEVER CROSSES NGINX
 # Every route here is also reachable at pmo.gobrandfactory.com/api/..., so the gate answers
 # nothing secret: who, and no more. The MCP server then fetches that person's Plane token
-# from token/ over loopback, proving itself with PMO_MEMBER_CONNECTOR_SECRET (set in both).
+# from token/ over loopback, proving itself with PMO_MEMBER_CONNECTOR_SECRET (set in both;
+# Plane also reads it from SECRET_FILE, for a container that is already running).
 # No secret configured, no token, ever. token/ mints only when asked at connect time, which
 # only follows a fresh approval; renewals just look it up, so deleting "Claude connector"
 # from Plane's API tokens really does cut the connection off.
@@ -69,6 +70,10 @@ _GRANT_SALT = "pmo-member-grant"
 TOKEN_LABEL = "Claude connector"
 TOKEN_DESCRIPTION = "Made when you connected PMO to an AI app. Delete it to disconnect."
 _MIN_SECRET = 32
+# Where Plane looks for the secret when the environment has none. A running container takes
+# a new environment variable only by being recreated, which loses anything copied into it
+# since; a file can be copied in like the code. Root-only, as the variable would be.
+SECRET_FILE = os.environ.get("PMO_MEMBER_CONNECTOR_SECRET_FILE", "/run/secrets/pmo_member_connector_secret")
 
 
 def _signed(value, salt, max_age):
@@ -96,7 +101,7 @@ def _unknown_app_page():
     return _page(
         403,
         "PMO doesn't recognise the app asking to connect",
-        "<p>PMO only sends approvals back to Claude or ChatGPT. If you didn't just choose "
+        "<p>PMO only sends approvals back to Claude, ChatGPT or Gemini. If you didn't just choose "
         "<b>Connect</b> in one of them, close this page.</p>",
     )
 
@@ -265,6 +270,18 @@ def member_consent(request):
 # ---- loopback, for the member MCP server --------------------------------------------
 
 
+def _configured_secret():
+    """The secret shared with the member MCP server: the environment's, else SECRET_FILE's."""
+    secret = os.environ.get("PMO_MEMBER_CONNECTOR_SECRET", "")
+    if secret:
+        return secret
+    try:
+        with open(SECRET_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:     # no file is no secret: token/ then answers nobody
+        return ""
+
+
 @csrf_exempt   # a machine caller with a shared secret, not a browser
 def member_token(request):
     """The connecting person's Plane token, for the member MCP server only.
@@ -272,7 +289,7 @@ def member_token(request):
     Without the right secret this answers 404 to everything, so the route is not even
     confirmed to exist. A secret shorter than _MIN_SECRET counts as none at all.
     """
-    secret = os.environ.get("PMO_MEMBER_CONNECTOR_SECRET", "")
+    secret = _configured_secret()
     offered = request.headers.get("X-PMO-Connector-Secret", "")
     if len(secret) < _MIN_SECRET or not hmac.compare_digest(offered.encode(), secret.encode()):
         return HttpResponse(status=404)

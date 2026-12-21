@@ -1,10 +1,11 @@
 # Fork addition: a personal, prioritized, gamified backlog ("Quest Board").
 #
-# Session-authed and same-origin, so any signed-in user reaches it with no extra
-# auth. Returns the caller's own open assigned work across every workspace,
-# scored so the top of the list is genuinely "what to do next", plus private RPG
-# stats (XP, level, streak) derived from their completed work. Nothing here is
-# comparative — a user only ever sees their own numbers.
+# Session-authed (or the member's connector token, see pmo_quest_auth.py), so any
+# signed-in user reaches it with no extra auth. Returns the caller's own open
+# assigned work across every workspace, scored so the top of the list is
+# genuinely "what to do next", plus private RPG stats (XP, level, streak)
+# derived from their completed work. Nothing here is comparative — a user only
+# ever sees their own numbers.
 import datetime
 import json
 import logging
@@ -18,6 +19,7 @@ from rest_framework.throttling import UserRateThrottle
 
 from plane.app.views.base import BaseAPIView
 from plane.app.views.pmo_guide import not_json
+from plane.app.views.pmo_quest_auth import QuestAPIView, is_token_request
 from plane.bgtasks.issue_activities_task import issue_activity
 from plane.db.models import (
     CycleIssue,
@@ -272,7 +274,7 @@ def _resolve_subject(request):
     as_user = request.GET.get("as")
     if not as_user:
         return request.user, None, None
-    if not InstanceAdmin.objects.filter(user=request.user).exists():
+    if is_token_request(request) or not InstanceAdmin.objects.filter(user=request.user).exists():
         return None, None, Response({"error": "not permitted"}, status=status.HTTP_403_FORBIDDEN)
     target = User.objects.filter(id=as_user).first()
     if not target:
@@ -435,7 +437,7 @@ def _pmo_needs(items):
     return found
 
 
-class MyBacklogEndpoint(BaseAPIView):
+class MyBacklogEndpoint(QuestAPIView):
     """The signed-in user's scored backlog and RPG stats.
 
     An instance admin may pass ?as=<user id> to read another member's board. The board
@@ -547,7 +549,7 @@ class MyBacklogEndpoint(BaseAPIView):
         }, status=status.HTTP_200_OK)
 
 
-class StartFocusEndpoint(BaseAPIView):
+class StartFocusEndpoint(QuestAPIView):
     """Commit to one task for a set number of minutes, starting now.
 
     Starting a block ends any other block the user has running: "now" is singular by
@@ -576,7 +578,7 @@ class StartFocusEndpoint(BaseAPIView):
         return Response({"ok": True, "active": _active_block_payload(request.user)}, status=status.HTTP_200_OK)
 
 
-class PauseFocusEndpoint(BaseAPIView):
+class PauseFocusEndpoint(QuestAPIView):
     """Hold the running block, or pick it back up.
 
     A block survives the interruption instead of being lost to it. Stopping and
@@ -613,7 +615,7 @@ class PauseFocusEndpoint(BaseAPIView):
         )
 
 
-class EndFocusEndpoint(BaseAPIView):
+class EndFocusEndpoint(QuestAPIView):
     """Land or abandon the running block.
 
     "landed" is for a block that ran its length, "stopped" for one cut short. Both are
@@ -636,7 +638,7 @@ class EndFocusEndpoint(BaseAPIView):
         )
 
 
-class SetTimeboxEndpoint(BaseAPIView):
+class SetTimeboxEndpoint(QuestAPIView):
     """Put a timebox on one of the caller's OWN items, from the Quest Board.
 
     Work arrives assigned but unestimated — 1 of 110 open assigned items carried an
@@ -700,7 +702,7 @@ class SetTimeboxEndpoint(BaseAPIView):
         )
 
 
-class CompleteQuestEndpoint(BaseAPIView):
+class CompleteQuestEndpoint(QuestAPIView):
     """Mark one of the caller's OWN items done, and grant its XP. Recorded in the
     item's history like any other completion."""
 

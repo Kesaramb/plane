@@ -66,3 +66,8 @@ from .sticky import StickyViewSet
 
 # Fork addition: the PMO hierarchy rollup and review decisions (plane/pmo/hierarchy.py)
 from .pmo import PMODecisionAPIEndpoint, PMOHierarchyAPIEndpoint
+
+from .page import (
+    ProjectPageAPIEndpoint,
+    ProjectPageDescriptionAPIEndpoint,
+)
